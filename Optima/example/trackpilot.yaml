@@ -1,0 +1,119 @@
+project:
+  name: "PennyWise"
+  description: "A local-first personal finance tracker for individuals who want full control over their financial data — no cloud sync, no subscription, no data leaving the machine."
+  status: "active"
+
+goals:
+  primary:
+    - "Track income, expenses, and savings across multiple accounts in a single dashboard"
+    - "Import transactions from CSV exports of major Indian and US banks"
+    - "Generate monthly and yearly financial reports with visual summaries"
+    - "Zero ongoing cost — fully offline after install, no subscriptions"
+  secondary:
+    - "Support budget envelopes for categories like rent, groceries, and entertainment"
+    - "Detect recurring transactions and surface reminders for upcoming ones"
+    - "Export any report as a PDF for sharing with a CA or financial advisor"
+    - "Portable data — user can copy the SQLite file between machines"
+
+tech_stack:
+  required:
+    - "Python 3.11+ (backend runtime)"
+    - "FastAPI (REST API framework)"
+    - "SQLite via SQLAlchemy ORM (local database — single file, no server)"
+    - "Alembic (database migrations)"
+    - "React 18 + TypeScript (frontend)"
+    - "Tailwind CSS (styling — utility classes only, no custom CSS files)"
+    - "Recharts (charts and data visualisations)"
+    - "Electron (desktop wrapper — starts FastAPI as a child process)"
+    - "ReportLab (PDF export)"
+  prohibited:
+    - "Any cloud database: Supabase, Firebase, PlanetScale, Neon, etc."
+    - "Redux or any global state manager — use React Context + hooks only"
+    - "Paid charting or UI component libraries"
+    - "Any analytics SDK, crash reporting, or telemetry without explicit user opt-in"
+    - "Floating-point arithmetic for monetary amounts — use integers (paise / cents)"
+
+architecture:
+  pattern: "Local monolith — separate frontend and backend processes, Electron as desktop shell"
+  decisions:
+    - "SQLite over PostgreSQL: keeps the entire database as a single portable file"
+    - "FastAPI over Django: lighter weight, async-first, no template engine needed"
+    - "Electron starts the FastAPI subprocess on launch and kills it on close"
+    - "REST API (not GraphQL): simpler to test with curl, easier to document"
+    - "All monetary values stored as integers (paise for INR, cents for USD) to eliminate floating-point rounding bugs"
+    - "All dates stored as ISO 8601 strings (YYYY-MM-DD) in SQLite for portability"
+  constraints:
+    - "Must function fully offline — no internet connection required after install"
+    - "Installer must work on Windows 10+ and macOS 12+ without administrator privileges"
+    - "Database file must remain human-accessible (i.e. openable in DB Browser for SQLite)"
+    - "No ORM lazy-loading — all queries must use explicit joins to avoid N+1 problems"
+    - "Dashboard must load within 500 ms for databases with up to 50,000 transactions"
+
+features:
+  in_scope:
+    - "Manual transaction entry: date, amount, category, account, type (income/expense), notes"
+    - "Account management: savings, current, credit card, cash wallet"
+    - "Category tagging with nested subcategories (e.g. Food > Dining Out)"
+    - "CSV import for HDFC Bank, SBI, ICICI, Axis Bank, Chase, and generic OFX format"
+    - "Column-mapping preview UI before committing a CSV import to the database"
+    - "Monthly budget setting per category"
+    - "Dashboard: net worth widget, monthly spend by category, savings rate"
+    - "Transaction list with search and filters: date range, category, account, amount range"
+    - "Monthly summary report and yearly summary report"
+    - "PDF export for any report view"
+    - "Data backup: export full SQLite file; restore by importing it"
+  out_of_scope:
+    - "Bank API integrations (Plaid, Yodlee, Account Aggregator framework) — v2 roadmap"
+    - "Multi-user or family sharing features"
+    - "Investment portfolio tracking (mutual funds, stocks, crypto)"
+    - "Loan EMI calculator or amortisation schedule"
+    - "Tax computation or ITR / tax-return filing assistance"
+    - "Mobile apps for iOS or Android"
+    - "Web-hosted or SaaS version"
+    - "Multi-currency accounts or real-time currency conversion"
+    - "Receipt scanning or OCR"
+
+api_contracts:
+  - "GET  /api/transactions?from=YYYY-MM-DD&to=YYYY-MM-DD&account_id=&category_id=&q="
+  - "POST /api/transactions  body: {date, amount_paise, category_id, account_id, type, notes}"
+  - "PUT  /api/transactions/:id"
+  - "DELETE /api/transactions/:id"
+  - "GET  /api/accounts"
+  - "POST /api/accounts  body: {name, type, currency, opening_balance_paise}"
+  - "GET  /api/categories"
+  - "POST /api/categories  body: {name, parent_id, icon, colour}"
+  - "POST /api/import/csv?bank=hdfc|sbi|icici|axis|chase|generic  multipart: file"
+  - "GET  /api/reports/monthly?year=YYYY&month=MM"
+  - "GET  /api/reports/yearly?year=YYYY"
+  - "GET  /api/budget?month=YYYY-MM"
+  - "PUT  /api/budget  body: {category_id, amount_paise, month}"
+  - "GET  /api/export/pdf?report=monthly&year=YYYY&month=MM"
+
+conventions:
+  naming:
+    - "Python: snake_case for variables and functions, PascalCase for classes"
+    - "React: PascalCase component filenames and function names (e.g. TransactionList.tsx)"
+    - "API routes: lowercase, hyphen-separated slugs (e.g. /api/bank-accounts)"
+    - "Database tables: plural snake_case (e.g. transactions, account_types, categories)"
+    - "React hooks: camelCase with 'use' prefix (e.g. useTransactions, useBudgetSummary)"
+  file_structure:
+    - "backend/         — FastAPI app root (main.py, routers/, models/, services/, db/)"
+    - "frontend/src/    — React app (components/, pages/, hooks/, api/, types/)"
+    - "electron/        — Electron main process (main.js) and preload scripts"
+    - "migrations/      — Alembic migration files (auto-numbered, e.g. 0001_initial.py)"
+    - "data/            — Default user data directory for SQLite file (gitignored)"
+    - "docs/            — API docs, CSV format specs, architecture diagrams"
+    - "tests/api/       — One test file per router (e.g. test_transactions.py)"
+  other:
+    - "Every API endpoint must have at least one test in tests/api/"
+    - "No direct database access from React — all data fetches go through the REST API"
+    - "Tailwind utility classes only in JSX — no inline style props, no custom CSS files except globals.css"
+    - "All user-facing currency display must go through a shared formatCurrency() util"
+
+notes:
+  - "Primary target user: solo freelancer or salaried employee in India managing personal finances"
+  - "UI language is English only for v1; Hindi localisation is a stretch goal for v2"
+  - "The CSV preview UI (column-mapping step) is the single most important UX flow — get this right"
+  - "Consider adding a last_modified timestamp to the SQLite file to simplify backup detection"
+  - "Recharts was chosen over Chart.js because its React-native API avoids imperative DOM refs"
+  - "The Electron main process must gracefully kill the FastAPI subprocess even on forced window close"

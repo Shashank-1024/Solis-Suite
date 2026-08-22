@@ -1,0 +1,107 @@
+{
+  "name": "optima-vscode",
+  "publisher": "optima-local",
+  "displayName": "Optima",
+  "description": "AI project spec governance and live drift detection for VS Code",
+  "version": "0.6.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "optima-sidebar",
+          "title": "Optima",
+          "icon": "media/optima_icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "optima-sidebar": [
+        {
+          "type": "webview",
+          "id": "optima.mainView",
+          "name": "Optima"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "optima.refresh",
+        "title": "Optima: Refresh"
+      },
+      {
+        "command": "optima.runDriftCheck",
+        "title": "Optima: Run Drift Check"
+      },
+      {
+        "command": "optima.loadSessionContext",
+        "title": "Optima: Load Session Context"
+      },
+      {
+        "command": "optima.openSpec",
+        "title": "Optima: Open Spec File"
+      },
+      {
+        "command": "optima.validateSpec",
+        "title": "Optima: Validate Spec"
+      },
+      {
+        "command": "optima.exportSpec",
+        "title": "Optima: Export Spec"
+      },
+      {
+        "command": "optima.syncClaudeMd",
+        "title": "Optima: Sync CLAUDE.md"
+      }
+    ],
+    "configuration": {
+      "title": "Optima",
+      "properties": {
+        "optima.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for the Python executable path. Optima auto-detects this automatically — only set this if your installation is in a non-standard location."
+        },
+        "optima.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for the server.py path. Optima auto-detects this automatically — only set this if your installation is in a non-standard location."
+        },
+        "optima.liveCheckEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable live spec violation checking on file save"
+        },
+        "optima.liveCheckDebounceMs": {
+          "type": "number",
+          "default": 500,
+          "description": "Milliseconds to wait after file save before running live check"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "js-yaml": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^20.19.43",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^2.22.0",
+    "typescript": "^5.0.0"
+  }
+}

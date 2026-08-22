@@ -1,0 +1,13 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+trackpilot.log
+optima.log
+*.pdf
+dashboard/frontend/node_modules/
+dashboard/frontend/dist/
+vscode-extension/node_modules/
+vscode-extension/out/
+*.vsix
