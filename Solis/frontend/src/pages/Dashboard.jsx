@@ -8,7 +8,7 @@ const DOWNLOADS = [
   {
     name: 'Download Optima',
     desc: 'The local MCP server that gives Claude Code persistent spec memory.',
-    href: 'https://github.com/shashank/optima/releases/latest',
+    href: '/optima',
     disabled: false,
     cta: 'Download',
   },

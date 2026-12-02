@@ -12,9 +12,9 @@ AI project spec governance and live drift detection, brought into the editor as 
 
 ## Requirements
 
-- Optima MCP server at `C:\Users\malva\Optima\`
-- Project registered via `optima: register project <path>`
-- `GROQ_API_KEY` in `C:\Users\malva\Optima\.env`
+- Optima installed with `install.bat` / `install.sh` (the extension finds it through `~/.optima/install_location.txt`)
+- Project registered via **Optima: Register This Workspace** (or `optima: register project <path>`)
+- Optional, for AI drift detection: `GROQ_API_KEY` in the `.env` file in your Optima folder
 
 ## Configuration
 

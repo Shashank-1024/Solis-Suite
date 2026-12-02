@@ -111,7 +111,7 @@ optima: open dashboard
 **Start manually:**
 
 ```bat
-cd C:\Users\malva\Optima
+cd C:\path\to\Optima
 venv\Scripts\python.exe dashboard\dashboard.py
 ```
 
@@ -127,10 +127,10 @@ Then open http://localhost:7842 in your browser.
 | Decisions Log | Sortable table of all architectural decisions |
 | Analytics | Spec coverage, drift trend, decisions per project, most violated constraints |
 
-**Build the frontend** (required once after install):
+**Build the frontend** (only from a source checkout; the Optima download already includes the built dashboard):
 
 ```bat
-cd C:\Users\malva\Optima\dashboard\frontend
+cd C:\path\to\Optima\dashboard\frontend
 npm install
 npm run build
 ```
@@ -245,10 +245,10 @@ Errors and info messages are logged to `trackpilot.log` in this folder.
 
 **Example:**
 ```
-register_project('OutreachOS', 'C:\Users\malva\OutreachOS')
+register_project('OutreachOS', 'C:\Users\me\OutreachOS')
 
 get_spec('OutreachOS')               ← uses registry
-get_spec('C:\Users\malva\OutreachOS') ← uses path directly (still works)
+get_spec('C:\Users\me\OutreachOS') ← uses path directly (still works)
 ```
 
 ---
@@ -282,7 +282,7 @@ update_section('OutreachOS', 'notes', 'Auth is deferred to v2.', mode='replace')
 
 > If the project does not have a `trackpilot.yaml`, the tool explains where to create one. Write-back does not work with README.md or CLAUDE.md.
 
-#### `add_decision(project, decision, reason, made_by="Shashank")`
+#### `add_decision(project, decision, reason, made_by="")`
 
 Append a structured architecture decision to `architecture.decisions` in `trackpilot.yaml`.
 
@@ -291,13 +291,13 @@ Append a structured architecture decision to `architecture.decisions` in `trackp
 | `project` | Registered name or full path |
 | `decision` | The decision made (e.g. "Use PostgreSQL over SQLite") |
 | `reason` | Why this decision was made |
-| `made_by` | Who made the decision (defaults to "Shashank") |
+| `made_by` | Who made the decision (defaults to the name in `~/.optima/identity.json`, set during dashboard setup, or `user` if none is set) |
 
 The date is generated automatically (today's date in `YYYY-MM-DD`).
 
 **Example:**
 ```
-add_decision('OutreachOS', 'Use PostgreSQL over SQLite', 'Need concurrent writes and JSON columns', 'Shashank')
+add_decision('OutreachOS', 'Use PostgreSQL over SQLite', 'Need concurrent writes and JSON columns', 'Alex')
 ```
 
 This produces a YAML entry like:
@@ -307,7 +307,7 @@ architecture:
     - decision: Use PostgreSQL over SQLite
       reason: Need concurrent writes and JSON columns
       date: 2026-06-27
-      made_by: Shashank
+      made_by: Alex
 ```
 
 ---
@@ -448,7 +448,7 @@ notes: []
 
 **Register a project (do this once per project):**
 ```
-register_project('OutreachOS', 'C:\Users\malva\OutreachOS')
+register_project('OutreachOS', 'C:\Users\me\OutreachOS')
 ```
 
 **At the start of a session:**
@@ -684,7 +684,7 @@ After writing, reports which fields still need to be filled in: `project.name`, 
 **Example:**
 ```
 create_spec_from_template('MyProject', 'fastapi')
-create_spec_from_template('C:\\Users\\malva\\NewApp', 'fullstack')
+create_spec_from_template('C:\\Users\\me\\NewApp', 'fullstack')
 ```
 
 **Optima dispatcher examples:**
@@ -756,7 +756,7 @@ Drift detection uses the **Groq API** (free tier available) to check whether you
 
 ### 2. Create the .env file
 
-Create `C:\Users\malva\Optima\.env` with this content:
+Create `.env` in your Optima folder (next to `server.py`) with this content:
 
 ```
 GROQ_API_KEY=gsk_your_key_here

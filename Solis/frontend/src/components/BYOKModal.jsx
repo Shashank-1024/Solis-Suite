@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import api from '../api.js'
+import api, { errorMessage } from '../api.js'
 
-export default function BYOKModal({ onClose, onSaved }) {
+export default function BYOKModal({ onClose, onSaved, reason = 'limit' }) {
   const [apiKey, setApiKey] = useState('')
   const [testing, setTesting] = useState(false)
   const [error, setError] = useState(null)
@@ -22,8 +22,8 @@ export default function BYOKModal({ onClose, onSaved }) {
       }
       await api.patch('/api/profile', { groq_api_key: apiKey })
       onSaved?.()
-    } catch {
-      setError('Something went wrong saving your key. Please try again.')
+    } catch (err) {
+      setError(errorMessage(err, 'Something went wrong saving your key. Please try again.'))
     } finally {
       setTesting(false)
     }
@@ -50,10 +50,14 @@ export default function BYOKModal({ onClose, onSaved }) {
         onClick={e => e.stopPropagation()}
       >
         <h2 style={{ margin: '0 0 0.5rem', fontSize: '1.25rem', fontWeight: 700 }}>
-          You've used your 50 free verifications
+          {reason === 'busy' ? 'Skip the queue with your own key' : "You've used your 50 free verifications"}
         </h2>
         <p style={{ margin: '0 0 1.25rem', color: 'var(--text-secondary)', fontSize: '0.9375rem', lineHeight: 1.6 }}>
-          Bring your own free Groq API key to keep verifying — Groq gives you 14,400 calls/day at no cost.
+          {reason === 'busy'
+            ? 'The shared free capacity is busy right now. Add your own free Groq API key and your verifications run on it straight away, without using your free verifications.'
+            : 'Bring your own free Groq API key to keep verifying.'}{' '}
+          Groq's free tier has daily limits that vary by model; see{' '}
+          <a href="https://console.groq.com/settings/limits" target="_blank" rel="noreferrer" className="link-underline" style={{ color: 'var(--accent-amber)' }}>console.groq.com</a>.
         </p>
 
         <ol style={{ margin: '0 0 1.25rem', paddingLeft: '1.25rem', fontSize: '0.875rem', color: 'var(--text-secondary)', lineHeight: 1.8 }}>

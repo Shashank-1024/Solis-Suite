@@ -76,9 +76,9 @@ export default function Landing() {
             gradientClass="gradient-text-optima"
             tagline="Persistent spec memory for Claude Code. Keeps your agent's understanding of the project aligned with what you actually meant."
             features={[
-              '22+ MCP tools for spec-aware development',
-              'Drift detection between spec and code',
-              'Runs entirely locally — nothing leaves your machine',
+              '37 MCP tools for spec-aware development',
+              'Drift detection, plus a Change Log of your edits vs AI edits',
+              'Runs locally — with Claude Code, or on its own from VS Code and the CLI',
             ]}
             onMouseEnter={() => setHoveredProduct('optima')}
             onMouseLeave={() => setHoveredProduct(null)}
@@ -127,8 +127,8 @@ export default function Landing() {
         <div className="card" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '2rem', textAlign: 'center' }}>
           {[
             { value: '50', label: 'free verifications, no card required' },
-            { value: '22+', label: 'MCP tools shipped in Optima' },
-            { value: '14,400', label: 'daily Groq calls with your own free key' },
+            { value: '37', label: 'MCP tools shipped in Optima' },
+            { value: '$0', label: 'after that, with your own free Groq key' },
           ].map(stat => (
             <div key={stat.label}>
               <div className="gradient-text" style={{ fontSize: '2.5rem', fontWeight: 800 }}>{stat.value}</div>

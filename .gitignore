@@ -17,3 +17,11 @@ Thumbs.db
 
 # Claude Code local settings
 .claude/
+
+*.db
+!.env.example
+!**/.env.example
+
+*.db
+!.env.example
+!**/.env.example

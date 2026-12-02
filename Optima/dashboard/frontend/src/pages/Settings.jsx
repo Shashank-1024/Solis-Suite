@@ -146,8 +146,8 @@ function IdentitySection() {
         </>
       ) : (
         <>
-          <InlineInput label="Name" value={editName} onChange={setEditName} placeholder="Shashank" />
-          <InlineInput label="Username" value={editUser} onChange={setEditUser} placeholder="shashank_dev" />
+          <InlineInput label="Name" value={editName} onChange={setEditName} placeholder="Your name" />
+          <InlineInput label="Username" value={editUser} onChange={setEditUser} placeholder="your_username" />
           <div style={{ display: 'flex', gap: 10, marginTop: 4 }}>
             <Btn onClick={save} loading={saving} variant="primary">Save</Btn>
             <Btn onClick={() => setEditing(false)} variant="secondary">Cancel</Btn>

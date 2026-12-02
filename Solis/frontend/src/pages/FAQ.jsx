@@ -24,15 +24,15 @@ const QUESTIONS = [
   },
   {
     q: 'What happens after my 50 free uses?',
-    a: 'You\'ll be prompted to add your own free Groq API key. Groq\'s free tier gives you 14,400 calls a day at no cost, so verification continues without any payment to Solis.',
+    a: 'You\'ll be prompted to add your own free Groq API key. Groq\'s free tier costs nothing; it has daily limits that vary by model (see console.groq.com). Verification continues without any payment to Solis.',
   },
   {
     q: 'Is Optima only for Claude Code?',
-    a: 'Optima is built as an MCP server for Claude Code specifically, and also generates config files (.cursorrules, AGENTS.md, .antigravity) so other AI coding assistants can stay in sync with the same spec.',
+    a: 'No. Optima is built as an MCP server for Claude Code, but it also works without any AI agent, from its VS Code extension or its command line. It generates config files (.cursorrules, AGENTS.md, .antigravity) so other AI coding assistants can stay in sync with the same spec.',
   },
   {
     q: 'Does Optima send my code anywhere?',
-    a: 'No, by default. Optima runs entirely locally and only reads your project\'s spec files. The one exception is AI drift detection, which sends recent code changes and your spec to Groq if you\'ve configured a Groq API key for that feature.',
+    a: 'No, by default. Optima runs entirely locally and only reads your project\'s spec files. Its Change Log also stays on your machine and records only who changed which lines, never the code itself. The one exception is AI drift detection, which sends recent code changes and your spec to Groq if you\'ve configured a Groq API key for that feature.',
   },
   {
     q: 'Can I use Solis on multiple devices?',

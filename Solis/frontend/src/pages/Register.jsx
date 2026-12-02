@@ -1,7 +1,8 @@
 import { useState } from 'react'
-import { useNavigate, Link } from 'react-router-dom'
+import { useNavigate, Link, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext.jsx'
 import AmbientOrbs from '../components/AmbientOrbs.jsx'
+import { errorMessage, safeNext } from '../api.js'
 
 const EXPERIENCE_LEVELS = [
   { key: 'beginner', label: 'Beginner', desc: 'New to coding. Veritas will explain issues in plain language, avoiding jargon.' },
@@ -12,6 +13,8 @@ const EXPERIENCE_LEVELS = [
 export default function Register() {
   const navigate = useNavigate()
   const { register } = useAuth()
+  const [searchParams] = useSearchParams()
+  const next = safeNext(searchParams.get('next'))
 
   const [name, setName] = useState('')
   const [username, setUsername] = useState('')
@@ -23,7 +26,7 @@ export default function Register() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
 
-  const canSubmit = name && username && email && password.length >= 6
+  const canSubmit = name && username && email && password.length >= 8
 
   async function handleSubmit(e) {
     e.preventDefault()
@@ -38,11 +41,9 @@ export default function Register() {
         experience_level: experienceLevel,
         groq_api_key: groqKey || null,
       })
-      navigate('/dashboard')
+      navigate(next)
     } catch (err) {
-      const detail = err.response?.data?.detail
-      const msg = typeof detail === 'string' ? detail : 'Could not create your account. Please try again.'
-      setError(msg)
+      setError(errorMessage(err, 'Could not create your account. Please try again.'))
     } finally {
       setLoading(false)
     }
@@ -77,7 +78,7 @@ export default function Register() {
 
         <div>
           <label style={labelStyle}>Password</label>
-          <input className="input-field" type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="At least 6 characters" required />
+          <input className="input-field" type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="At least 8 characters" required />
         </div>
 
         <div>
@@ -157,7 +158,7 @@ export default function Register() {
       </form>
 
       <p style={{ textAlign: 'center', marginTop: '1.5rem', fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
-        Already have an account? <Link to="/login" className="link-underline" style={{ color: 'var(--accent-amber)' }}>Log in</Link>
+        Already have an account? <Link to={next !== '/dashboard' ? `/login?next=${encodeURIComponent(next)}` : '/login'} className="link-underline" style={{ color: 'var(--accent-amber)' }}>Log in</Link>
       </p>
       </div>
     </div>

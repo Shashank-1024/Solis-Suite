@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 import agent_generator as ag
+from version import VERSION
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s — %(message)s")
 log = logging.getLogger("optima.dashboard")
@@ -55,7 +56,7 @@ def _migrate_optima_data() -> None:
 
 _migrate_optima_data()
 
-app = FastAPI(title="Optima Dashboard", version="0.10.0")
+app = FastAPI(title="Optima Dashboard", version=VERSION)
 
 app.add_middleware(
     CORSMiddleware,
@@ -715,7 +716,7 @@ async def get_identity():
 
 @app.get("/api/version")
 async def get_version():
-    return {"version": "0.10.0"}
+    return {"version": VERSION}
 
 
 @app.post("/api/settings/reset-onboarding")
@@ -767,7 +768,7 @@ code,pre{background:#1E2438;padding:2px 8px;border-radius:6px;font-size:0.9em}
 pre{padding:16px;overflow:auto;display:block}
 </style></head>
 <body>
-<h1>&#x2B21; Optima Dashboard v0.10.0</h1>
+<h1>&#x2B21; Optima Dashboard v""" + VERSION + """</h1>
 <p>Backend is running. Build the frontend to see the dashboard:</p>
 <pre>cd dashboard/frontend
 npm install
@@ -778,5 +779,5 @@ npm run build</pre>
 
 if __name__ == "__main__":
     import uvicorn
-    print("Optima Dashboard v0.10.0  ->  http://localhost:7842")
+    print(f"Optima Dashboard v{VERSION}  ->  http://localhost:7842")
     uvicorn.run(app, host="127.0.0.1", port=7842)

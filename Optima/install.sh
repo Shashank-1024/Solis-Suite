@@ -37,7 +37,7 @@ run() {
 
 echo ""
 echo "====================================================================="
-echo " Optima v0.11.1 - Installer"
+echo " Optima v0.12.2 - Installer"
 [ "$DRY_RUN" = 1 ] && echo " DRY RUN: nothing will be changed"
 echo "====================================================================="
 echo ""
@@ -122,7 +122,37 @@ else
     echo "[OK] Install location written to $MARKER_FILE"
 fi
 
-# ---- 5. Claude Code (optional) -------------------------------------------------
+# ---- 5. VS Code extension (optional; never fails the install) -------------------
+# A download ships exactly one optima-vscode-*.vsix; with several, the last listed is used.
+echo ""
+VSCODE_STATUS="skipped"
+VSIX=""
+for f in "$SCRIPT_DIR"/vscode-extension/optima-vscode-*.vsix; do
+    [ -f "$f" ] && VSIX="$f"
+done
+if [ -z "$VSIX" ]; then
+    echo "[i] No optima-vscode-*.vsix in vscode-extension/; skipping the VS Code extension."
+elif ! command -v code >/dev/null 2>&1; then
+    echo "[i] VS Code's \`code\` command not found. To add the Optima extension later, run:"
+    echo "      code --install-extension \"$VSIX\""
+    echo "    or in VS Code: Extensions view, \"...\" menu, \"Install from VSIX...\", and pick that file."
+    VSCODE_STATUS="not installed (manual step above)"
+elif [ "$DRY_RUN" = 1 ]; then
+    echo "[dry-run] Would run: code --install-extension \"$VSIX\" --force"
+    VSCODE_STATUS="would install"
+else
+    echo "Installing the Optima VS Code extension..."
+    if code --install-extension "$VSIX" --force; then
+        echo "[OK] Optima VS Code extension installed. Reload VS Code to use it."
+        VSCODE_STATUS="installed"
+    else
+        echo "[!] \"code --install-extension\" did not succeed. Optima still works; to retry:"
+        echo "      code --install-extension \"$VSIX\""
+        VSCODE_STATUS="not installed (see above)"
+    fi
+fi
+
+# ---- 6. Claude Code (optional) -------------------------------------------------
 echo ""
 CLAUDE_STATUS="skipped"
 if ! command -v claude >/dev/null 2>&1; then
@@ -145,7 +175,7 @@ else
     fi
 fi
 
-# ---- 6. Summary ------------------------------------------------------------------
+# ---- 7. Summary ------------------------------------------------------------------
 echo ""
 echo "====================================================================="
 if [ "$DRY_RUN" = 1 ]; then echo " Dry run complete. Nothing was changed."; else echo " Optima is installed."; fi
@@ -154,10 +184,11 @@ echo " Python:       $PY_VER ($PY_EXE)"
 echo " Venv:         $VENV_DIR"
 echo " Packages:     requirements.txt + dashboard/requirements.txt"
 echo " Marker:       $MARKER_FILE"
+echo " VS Code ext:  $VSCODE_STATUS"
 echo " Claude Code:  $CLAUDE_STATUS"
 echo ""
 echo " Without an agent:"
-echo "   VS Code: install the Optima extension, open a project, run \"Optima: Register This Workspace\"."
+echo "   VS Code: with the Optima extension, open a project, run \"Optima: Register This Workspace\"."
 echo "   Terminal, from $SCRIPT_DIR:"
 echo "     venv/bin/python cli.py health"
 echo "     venv/bin/python cli.py \"register MyProject /path/to/project\""

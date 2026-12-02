@@ -31,7 +31,7 @@ set "MCP_ADD_CMD=claude mcp add optima "%VENV_PY%" -- "%SERVER_PY%""
 
 echo.
 echo =====================================================================
-echo  Optima v0.11.1 - Installer
+echo  Optima v0.12.2 - Installer
 if "%DRY_RUN%"=="1" echo  DRY RUN: nothing will be changed
 echo =====================================================================
 echo.
@@ -96,7 +96,44 @@ if "%DRY_RUN%"=="1" (
     echo [OK] Install location written to %MARKER_FILE%
 )
 
-REM ---- 5. Claude Code (optional) --------------------------------------------
+REM ---- 5. VS Code extension (optional; never fails the install) ---------------
+REM A download ships exactly one optima-vscode-*.vsix; with several, the last listed is used.
+echo.
+set "VSCODE_STATUS=skipped"
+set "VSIX="
+for %%F in ("%SCRIPT_DIR%\vscode-extension\optima-vscode-*.vsix") do set "VSIX=%%~fF"
+if not defined VSIX goto vscode_no_vsix
+where code >nul 2>&1
+if errorlevel 1 goto vscode_missing
+if "%DRY_RUN%"=="1" goto vscode_dry
+echo Installing the Optima VS Code extension...
+call code --install-extension "%VSIX%" --force
+if errorlevel 1 goto vscode_failed
+echo [OK] Optima VS Code extension installed. Reload VS Code to use it.
+set "VSCODE_STATUS=installed"
+goto vscode_done
+:vscode_failed
+echo [!] "code --install-extension" did not succeed. Optima still works; to retry:
+echo       code --install-extension "%VSIX%"
+set "VSCODE_STATUS=not installed (see above)"
+goto vscode_done
+:vscode_dry
+echo [dry-run] Would run: code --install-extension "%VSIX%" --force
+set "VSCODE_STATUS=would install"
+goto vscode_done
+:vscode_missing
+echo [i] VS Code's `code` command not found. To add the Optima extension later, run:
+echo       code --install-extension "%VSIX%"
+echo     or in VS Code: Extensions view, "..." menu, "Install from VSIX...", and pick that file.
+set "VSCODE_STATUS=not installed (manual step above)"
+goto vscode_done
+:vscode_no_vsix
+echo [i] No optima-vscode-*.vsix in vscode-extension\; skipping the VS Code extension.
+:vscode_done
+REM Clear errorlevel so a failed optional step cannot leak into later checks.
+ver >nul
+
+REM ---- 6. Claude Code (optional) --------------------------------------------
 echo.
 set "CLAUDE_STATUS=skipped"
 where claude >nul 2>&1
@@ -124,7 +161,7 @@ echo     To connect it later, run:
 echo       %MCP_ADD_CMD%
 :claude_done
 
-REM ---- 6. Summary -------------------------------------------------------------
+REM ---- 7. Summary -------------------------------------------------------------
 echo.
 echo =====================================================================
 if "%DRY_RUN%"=="1" (echo  Dry run complete. Nothing was changed.) else (echo  Optima is installed.)
@@ -133,10 +170,11 @@ echo  Python:       %PY_VER% ^(%PY_EXE%^)
 echo  Venv:         %VENV_DIR%
 echo  Packages:     requirements.txt + dashboard\requirements.txt
 echo  Marker:       %MARKER_FILE%
+echo  VS Code ext:  %VSCODE_STATUS%
 echo  Claude Code:  %CLAUDE_STATUS%
 echo.
 echo  Without an agent:
-echo    VS Code: install the Optima extension, open a project, run "Optima: Register This Workspace".
+echo    VS Code: with the Optima extension, open a project, run "Optima: Register This Workspace".
 echo    Terminal, from %SCRIPT_DIR%:
 echo      venv\Scripts\python.exe cli.py health
 echo      venv\Scripts\python.exe cli.py "register MyProject C:\path\to\project"

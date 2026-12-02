@@ -1,5 +1,18 @@
 # Optima Changelog
 
+## v0.12.2 (2026-12-02) (VS Code extension 0.9.1)
+
+### No hard-coded personal names
+- `add_decision`: `made_by` no longer defaults to a hard-coded name. When it is not given, it is the `name` in `~/.optima/identity.json` (set in the dashboard's setup), or `user` if there is none.
+- Dashboard setup and Settings: the Name / Username placeholders are generic ("Your name", "your_username").
+- README `add_decision` example uses a neutral name.
+
+### Dashboard version from version.py
+- `dashboard.py` (FastAPI app version, `/api/version`, the "frontend not built" page, the startup line), `start_dashboard.bat` and `start_dashboard.sh` read the version from `version.py` instead of printing a stale "v0.10.0". The dashboard sidebar shows the version from `/api/version`.
+
+### Distribution
+- `scripts/build_dist.py` writes to `../Solis/backend/assets/optima.zip` by default (`--out` still overrides it). Solis serves the zip only through its login-gated download endpoint, never as a public static file.
+
 ## v0.12.1 (2026-12-02) (VS Code extension 0.9.1)
 
 ### Agent config generators

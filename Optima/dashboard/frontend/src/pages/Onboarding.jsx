@@ -252,8 +252,8 @@ function StepIdentity({ onNext }) {
         This stays on your machine — just a personal touch, nothing is sent anywhere.
       </p>
 
-      <InputField label="Your Name" value={name} onChange={setName} placeholder="Shashank" />
-      <InputField label="Username" value={username} onChange={setUsername} placeholder="shashank_dev" />
+      <InputField label="Your Name" value={name} onChange={setName} placeholder="Your name" />
+      <InputField label="Username" value={username} onChange={setUsername} placeholder="your_username" />
 
       <InlineError msg={error} />
 

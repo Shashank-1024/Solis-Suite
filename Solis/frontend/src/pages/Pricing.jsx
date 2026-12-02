@@ -18,8 +18,8 @@ export default function Pricing() {
             <span className="gradient-text" style={{ fontSize: '2.5rem', fontWeight: 800 }}>Free</span>
           </div>
           <p style={{ color: 'var(--text-secondary)', fontSize: '0.9375rem', lineHeight: 1.65, margin: '0 0 1.5rem' }}>
-            50 verifications included on us. After that, bring your own free Groq API key —
-            14,400 calls a day, at no cost to you.
+            50 verifications included on us. After that, bring your own free Groq API key, at no
+            cost to you. Groq's free tier has daily limits that vary by model; see console.groq.com.
           </p>
 
           <ul style={{ margin: '0 0 1.75rem', padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>

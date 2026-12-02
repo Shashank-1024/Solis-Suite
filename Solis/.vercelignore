@@ -1,0 +1,17 @@
+# Never upload these with `vercel` CLI deploys (Git deploys only see committed files anyway).
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+**/*.db
+**/venv
+**/.venv
+**/__pycache__
+**/node_modules
+frontend/dist
+backend/tests
+backend/requirements-dev.txt
+.claude
+.vscode

@@ -1,11 +1,14 @@
 import { useState } from 'react'
-import { useNavigate, Link } from 'react-router-dom'
+import { useNavigate, Link, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext.jsx'
 import AmbientOrbs from '../components/AmbientOrbs.jsx'
+import { errorMessage, safeNext } from '../api.js'
 
 export default function Login() {
   const navigate = useNavigate()
   const { login } = useAuth()
+  const [searchParams] = useSearchParams()
+  const next = safeNext(searchParams.get('next'))
 
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -18,9 +21,9 @@ export default function Login() {
     setError(null)
     try {
       await login({ email, password })
-      navigate('/dashboard')
-    } catch {
-      setError('Invalid email or password.')
+      navigate(next)
+    } catch (err) {
+      setError(err?.response?.status === 401 ? 'Invalid email or password.' : errorMessage(err, 'Could not log in. Please try again.'))
     } finally {
       setLoading(false)
     }
@@ -62,7 +65,7 @@ export default function Login() {
         </form>
 
         <p style={{ textAlign: 'center', marginTop: '1.5rem', fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
-          Don't have an account? <Link to="/register" className="link-underline" style={{ color: 'var(--accent-amber)' }}>Sign up</Link>
+          Don't have an account? <Link to={next !== '/dashboard' ? `/register?next=${encodeURIComponent(next)}` : '/register'} className="link-underline" style={{ color: 'var(--accent-amber)' }}>Sign up</Link>
         </p>
       </div>
     </div>

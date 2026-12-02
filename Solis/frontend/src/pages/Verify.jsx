@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import api from '../api.js'
+import api, { errorCode, errorMessage } from '../api.js'
 import VerdictSummary from '../components/VerdictSummary.jsx'
 import RequirementBreakdown from '../components/RequirementBreakdown.jsx'
 import DangerFlags from '../components/DangerFlags.jsx'
@@ -160,7 +160,9 @@ export default function Verify() {
   const [error, setError] = useState(null)
   const [result, setResult] = useState(null)
   const [correctionPrompt, setCorrectionPrompt] = useState(null)
-  const [showBYOK, setShowBYOK] = useState(false)
+  // null | 'limit' (free uses spent) | 'busy' (shared free capacity rate-limited)
+  const [showBYOK, setShowBYOK] = useState(null)
+  const [errorOffersKey, setErrorOffersKey] = useState(false)
 
   const [verifications, setVerifications] = useState([])
   const [activeId, setActiveId] = useState(null)
@@ -184,6 +186,7 @@ export default function Verify() {
   async function handleVerify() {
     setLoading(true)
     setError(null)
+    setErrorOffersKey(false)
     try {
       const res = await api.post('/api/verify', { requirement, code })
       setResult(res.data)
@@ -195,12 +198,11 @@ export default function Verify() {
       ])
     } catch (err) {
       if (err.response?.status === 402) {
-        setShowBYOK(true)
+        setShowBYOK('limit')
         return
       }
-      const detail = err.response?.data?.detail
-      const msg = typeof detail === 'string' ? detail : 'Something went wrong. Please try again.'
-      setError(msg)
+      setError(errorMessage(err))
+      setErrorOffersKey(errorCode(err) === 'free_capacity_busy')
     } finally {
       setLoading(false)
     }
@@ -252,7 +254,8 @@ export default function Verify() {
   }
 
   function handleBYOKSaved() {
-    setShowBYOK(false)
+    setShowBYOK(null)
+    setErrorOffersKey(false)
     handleVerify()
   }
 
@@ -273,7 +276,7 @@ export default function Verify() {
   return (
     <div style={{ position: 'relative', paddingTop: '68px' }}>
       <AmbientOrbs colors={['#5B8DEF', '#2DD4A7']} />
-      {showBYOK && <BYOKModal onClose={() => setShowBYOK(false)} onSaved={handleBYOKSaved} />}
+      {showBYOK && <BYOKModal reason={showBYOK} onClose={() => setShowBYOK(null)} onSaved={handleBYOKSaved} />}
 
       <div style={{ position: 'relative', zIndex: 1, display: 'flex' }}>
         <HistorySidebar
@@ -321,7 +324,7 @@ export default function Verify() {
                       issues={issues}
                       correctionPrompt={correctionPrompt}
                       onPromptGenerated={setCorrectionPrompt}
-                      onUsageLimitReached={() => setShowBYOK(true)}
+                      onUsageLimitReached={(reason) => setShowBYOK(reason || 'limit')}
                       verificationId={activeId}
                     />
                   )}
@@ -405,6 +408,13 @@ export default function Verify() {
                       }}
                     >
                       {error}
+                      {errorOffersKey && (
+                        <div style={{ marginTop: '0.75rem' }}>
+                          <button className="btn-primary" onClick={() => setShowBYOK('busy')} style={{ fontSize: '0.8125rem', padding: '0.45rem 1rem' }}>
+                            Add your own Groq key
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

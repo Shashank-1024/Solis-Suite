@@ -1,6 +1,8 @@
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext.jsx'
 import AmbientOrbs from '../components/AmbientOrbs.jsx'
+import api, { errorMessage } from '../api.js'
 
 function CodeBlock({ children }) {
   return (
@@ -23,6 +25,30 @@ function CodeBlock({ children }) {
 export default function Optima() {
   const { user, loading } = useAuth()
   const downloadButtonStyle = { fontSize: '0.875rem', padding: '0.6rem 1.25rem', textDecoration: 'none' }
+  const [version, setVersion] = useState(null)
+  const [downloading, setDownloading] = useState(false)
+  const [downloadError, setDownloadError] = useState(null)
+
+  useEffect(() => {
+    api.get('/api/optima/info')
+      .then(res => setVersion(res.data.version))
+      .catch(() => {})
+  }, [])
+
+  // The zip is never a public file: ask the API for a 60-second download token (requires a
+  // session), then navigate to the token URL so the browser downloads the attachment.
+  async function handleDownload() {
+    setDownloading(true)
+    setDownloadError(null)
+    try {
+      const res = await api.post('/api/optima/download-token')
+      window.location.assign(res.data.url)
+    } catch (err) {
+      setDownloadError(errorMessage(err, 'Could not start the download. Please try again.'))
+    } finally {
+      setDownloading(false)
+    }
+  }
 
   return (
     <div style={{ position: 'relative', overflow: 'hidden' }}>
@@ -39,6 +65,7 @@ export default function Optima() {
         Code persistent memory of your project spec, with deep native integration via
         MCP. It also keeps Cursor, Codex, and Antigravity in sync automatically by
         generating and updating their native config files whenever your spec changes.
+        No agent? It works on its own from VS Code or the command line.
         Nothing is uploaded to Solis.
       </p>
 
@@ -50,22 +77,31 @@ export default function Optima() {
             then open a terminal inside that folder for the next step.
           </p>
           {loading ? null : user ? (
-            <a
-              href="/downloads/optima.zip"
-              download
+            <button
+              type="button"
+              onClick={handleDownload}
+              disabled={downloading}
               className="btn-secondary-optima"
               style={downloadButtonStyle}
             >
-              Download Optima (.zip)
-            </a>
+              {downloading ? 'Preparing download...' : `Download Optima${version ? ` ${version}` : ''} (.zip)`}
+            </button>
           ) : (
             <Link
-              to="/register?redirect=optima"
+              to="/login?next=/optima"
               className="btn-secondary-optima"
               style={downloadButtonStyle}
             >
-              Sign up to download
+              Log in to download
             </Link>
+          )}
+          {!loading && !user && (
+            <p style={{ margin: '0.5rem 0 0', color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
+              No account? <Link to="/register?next=/optima" className="link-underline">Sign up free</Link>.
+            </p>
+          )}
+          {downloadError && (
+            <p style={{ color: 'var(--error)', fontSize: '0.875rem', margin: '0.5rem 0 0' }}>{downloadError}</p>
           )}
         </div>
 
@@ -74,18 +110,21 @@ export default function Optima() {
           <p style={{ margin: '0 0 0.5rem', color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
             Open a terminal in the Optima folder and run:
           </p>
-          <CodeBlock>{`install.bat   (Windows)\ninstall.sh    (macOS / Linux)`}</CodeBlock>
+          <CodeBlock>{`install.bat     (Windows)\n./install.sh    (macOS / Linux)`}</CodeBlock>
           <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
-            This creates a virtual environment, installs dependencies, and automatically
-            attempts to register Optima with Claude Code using the <code>claude mcp add</code> command.
+            You need Python 3.12 (3.11 and 3.13 also work). The installer creates a virtual
+            environment and installs dependencies. If it finds VS Code's <code>code</code> command it
+            installs the bundled VS Code extension, and if it finds Claude Code it registers Optima
+            with <code>claude mcp add</code>. Neither is required. Add <code>--dry-run</code> to see
+            every step without changing anything.
           </p>
         </div>
 
         <div>
-          <h3 style={{ fontSize: '0.9375rem', fontWeight: 700, margin: '0 0 0.5rem' }}>3. Confirm registration (if auto-registration didn't work)</h3>
+          <h3 style={{ fontSize: '0.9375rem', fontWeight: 700, margin: '0 0 0.5rem' }}>3. Connect Claude Code (optional)</h3>
           <p style={{ margin: '0 0 0.5rem', color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
-            If the installer couldn't auto-register (e.g. Claude Code CLI wasn't found on
-            your PATH), run this command manually in your terminal:
+            If the installer didn't register Optima (e.g. Claude Code CLI wasn't found on
+            your PATH), run this command manually in your terminal. The installer prints it with your paths filled in:
           </p>
           <CodeBlock>{`claude mcp add optima "C:\\Users\\YourName\\Optima\\venv\\Scripts\\python.exe" -- "C:\\Users\\YourName\\Optima\\server.py"`}</CodeBlock>
           <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
@@ -104,6 +143,27 @@ export default function Optima() {
           <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
             Optima understands natural phrasing — "optima: show my registered projects" or
             "optima: check drift for MyProject" all work too.
+          </p>
+          <p style={{ margin: '0.75rem 0 0.5rem', color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
+            No AI agent? In VS Code, open your project and run <code>Optima: Register This Workspace</code>.
+            Or use the same commands from a terminal in the Optima folder:
+          </p>
+          <CodeBlock>{`venv\\Scripts\\python.exe cli.py health\nvenv\\Scripts\\python.exe cli.py "register MyProject C:\\path\\to\\MyProject"`}</CodeBlock>
+        </div>
+
+        <div>
+          <h3 style={{ fontSize: '0.9375rem', fontWeight: 700, margin: '0 0 0.5rem' }}>New in Optima 0.12</h3>
+          <p style={{ margin: '0 0 0.5rem', color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
+            <strong>Works without an AI agent.</strong> All 37 tools run from the VS Code extension and the
+            command line, not just from Claude Code.
+          </p>
+          <p style={{ margin: '0 0 0.5rem', color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
+            <strong>Change Log.</strong> See who changed which lines of which file, you or an AI agent.
+            It is stored on your machine and records metadata only, never code.
+          </p>
+          <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
+            <strong>Readable tables.</strong> Project lists, drift history and reports show as proper tables
+            in VS Code and as aligned tables in the terminal.
           </p>
         </div>
 

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import api from '../api.js'
+import api, { errorCode, errorMessage } from '../api.js'
 import CorrectionPromptDisplay from './CorrectionPromptDisplay.jsx'
 
 export default function CorrectionPromptCTA({
@@ -13,10 +13,12 @@ export default function CorrectionPromptCTA({
 }) {
   const [generating, setGenerating] = useState(false)
   const [error, setError] = useState(null)
+  const [errorOffersKey, setErrorOffersKey] = useState(false)
 
   async function handleGenerate() {
     setGenerating(true)
     setError(null)
+    setErrorOffersKey(false)
     try {
       const res = await api.post('/api/generate-correction-prompt', {
         requirement,
@@ -27,12 +29,11 @@ export default function CorrectionPromptCTA({
       onPromptGenerated(res.data.correction_prompt)
     } catch (err) {
       if (err.response?.status === 402) {
-        onUsageLimitReached?.()
+        onUsageLimitReached?.('limit')
         return
       }
-      const detail = err.response?.data?.detail
-      const msg = typeof detail === 'string' ? detail : 'Something went wrong. Please try again.'
-      setError(msg)
+      setError(errorMessage(err))
+      setErrorOffersKey(errorCode(err) === 'free_capacity_busy')
     } finally {
       setGenerating(false)
     }
@@ -91,6 +92,11 @@ export default function CorrectionPromptCTA({
           }}
         >
           <span style={{ color: 'var(--error)', fontSize: '0.875rem' }}>{error}</span>
+          {errorOffersKey && (
+            <button className="btn-primary" onClick={() => onUsageLimitReached?.('busy')} style={{ fontSize: '0.8125rem', padding: '0.35rem 0.9rem' }}>
+              Add your own Groq key
+            </button>
+          )}
           <button
             onClick={() => setError(null)}
             style={{

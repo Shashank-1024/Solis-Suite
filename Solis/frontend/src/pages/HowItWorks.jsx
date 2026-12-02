@@ -27,8 +27,8 @@ const OPTIMA_STEPS = [
     ),
   },
   {
-    title: 'Register it with Claude Code',
-    desc: 'Optima runs as a local MCP server, giving Claude persistent memory of your spec across sessions.',
+    title: 'Register your project',
+    desc: 'Optima runs as a local MCP server, giving Claude persistent memory of your spec across sessions. No agent? Use it from VS Code or the command line.',
     icon: (
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--accent-amber)" strokeWidth="2">
         <circle cx="12" cy="12" r="10" />
@@ -38,7 +38,7 @@ const OPTIMA_STEPS = [
   },
   {
     title: 'Build, and let it catch drift',
-    desc: 'As code changes, Optima flags anything that drifts from what the spec actually said.',
+    desc: 'As code changes, Optima flags anything that drifts from what the spec actually said, and its Change Log shows which edits were yours and which were AI\'s.',
     icon: (
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--accent-amber)" strokeWidth="2">
         <path d="M22 12h-4l-3 9L9 3l-3 9H2" />

@@ -63,10 +63,14 @@ const IconSettings = () => (
 export default function Sidebar() {
   const onProjectDetailPage = !!useMatch('/projects/:name')
   const [identity, setIdentity] = useState(null)
+  const [version, setVersion] = useState(null)
 
   useEffect(() => {
     axios.get('/api/identity')
       .then(r => setIdentity(r.data))
+      .catch(() => {})
+    axios.get('/api/version')
+      .then(r => setVersion(r.data.version))
       .catch(() => {})
   }, [])
 
@@ -174,7 +178,7 @@ export default function Sidebar() {
           <IconSettings /> Settings
         </NavLink>
         <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: 4, paddingLeft: 12 }}>
-          v0.10.0
+          {version ? `v${version}` : ''}
         </div>
       </div>
     </nav>

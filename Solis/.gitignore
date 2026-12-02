@@ -1,8 +1,32 @@
-backend/venv/
-backend/__pycache__/
-backend/.env
-backend/solis.db
-frontend/node_modules/
-frontend/dist/
-frontend/.env
+# Secrets: real env files are never committed (the .env.example templates are).
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+venv/
+.venv/
+__pycache__/
 *.pyc
+.pytest_cache/
+
+# Node / build output
+node_modules/
+frontend/dist/
+
+# Vercel CLI local state
+.vercel/
+
+# Editor / local tool settings
+.claude/settings.local.json
+
+# NOTE: backend/assets/ is deliberately NOT ignored: backend/assets/optima.zip must be deployed
+# (it is served only through the login-gated /api/optima/download endpoint).

@@ -1008,16 +1008,29 @@ def update_section(
         return f"Error updating section: {e}"
 
 
+def _default_decision_author() -> str:
+    """Name from ~/.optima/identity.json (set in the dashboard's setup), else "user"."""
+    try:
+        data = json.loads((Path.home() / ".optima" / "identity.json").read_text(encoding="utf-8"))
+        name = str(data.get("name") or "").strip()
+        if name:
+            return name
+    except Exception:
+        pass
+    return "user"
+
+
 @mcp.tool()
 def add_decision(
     project: str,
     decision: str,
     reason: str,
-    made_by: str = "Shashank",
+    made_by: str = "",
 ) -> str:
     """
     Append a structured decision entry to architecture.decisions in trackpilot.yaml.
     Each entry stores: decision, reason, date (today, auto-generated), made_by.
+    made_by defaults to the name in ~/.optima/identity.json, or "user" if none is set.
     Creates a timestamped backup before writing.
     project: registered name or full path.
     """
@@ -1049,7 +1062,7 @@ def add_decision(
             "decision": decision,
             "reason": reason,
             "date": date.today().isoformat(),
-            "made_by": made_by,
+            "made_by": (made_by or "").strip() or _default_decision_author(),
         }
 
         arch = data.setdefault("architecture", {})
