@@ -191,10 +191,12 @@ def get_diff_text(project_path: Path, commits: int = 1) -> tuple[list[dict], str
 # ---------------------------------------------------------------------------
 
 def analyze_drift(diff_text: str, spec_text: str, project_name: str) -> dict:
-    """Call Groq API to analyze whether code changes violate the project spec."""
-    from groq import Groq
+    """Call Groq API to analyze whether code changes violate the project spec.
 
-    client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
+    Raises groq_client.GroqCallError with a user-facing message on API failure,
+    truncation, or an unparseable answer.
+    """
+    from groq_client import GroqCallError, complete, get_model
 
     prompt = f"""You are a code review assistant checking whether recent code changes comply with a project spec.
 
@@ -227,19 +229,28 @@ Severity guide:
 
 Return only valid JSON. No explanation text outside the JSON."""
 
-    response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=[{"role": "user", "content": prompt}],
+    # JSON mode guarantees syntactically valid JSON; reasoning_effort=low keeps
+    # latency down. The budget covers reasoning tokens + the JSON answer.
+    raw = complete(
+        [{"role": "user", "content": prompt}],
+        max_completion_tokens=4000,
         temperature=0,
-        max_tokens=1000,
+        reasoning_effort="low",
+        response_format={"type": "json_object"},
     )
-
-    raw = response.choices[0].message.content.strip()
     if raw.startswith("```"):
         raw = raw.split("```")[1]
         if raw.startswith("json"):
             raw = raw[4:]
-    return json.loads(raw.strip())
+    try:
+        result = json.loads(raw.strip())
+    except json.JSONDecodeError:
+        raise GroqCallError(
+            f"Groq model '{get_model()}' returned a drift analysis that was not valid JSON. Try again."
+        ) from None
+    if not isinstance(result, dict):
+        raise GroqCallError(f"Groq model '{get_model()}' returned an unexpected drift analysis shape. Try again.")
+    return result
 
 
 # ---------------------------------------------------------------------------

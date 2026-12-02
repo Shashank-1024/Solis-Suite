@@ -159,10 +159,8 @@ def verify(body: VerifyRequest, user: dict = Depends(verify_token)):
     try:
         result = verification_engine.analyze(body.requirement, body.code, api_key)
     except (APIConnectionError, RateLimitError, APIStatusError) as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Verification service temporarily unavailable. Please try again in a moment.",
-        ) from exc
+        status, message = verification_engine.describe_groq_error(exc)
+        raise HTTPException(status_code=status, detail=message) from None
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -228,10 +226,8 @@ def generate_correction_prompt(body: CorrectionPromptRequest, user: dict = Depen
             body.requirement, body.code, body.issues, api_key
         )
     except (APIConnectionError, RateLimitError, APIStatusError) as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Verification service temporarily unavailable. Please try again in a moment.",
-        ) from exc
+        status, message = verification_engine.describe_groq_error(exc)
+        raise HTTPException(status_code=status, detail=message) from None
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -301,19 +297,29 @@ def test_groq_key(body: TestGroqKeyRequest, user: dict = Depends(verify_token)):
     if not body.api_key.strip():
         raise HTTPException(status_code=400, detail="API key must not be empty.")
 
+    # Test against the configured model (SOLIS_GROQ_MODEL), the one verification will use.
+    model = verification_engine.get_model()
     try:
-        client = Groq(api_key=body.api_key)
+        client = Groq(api_key=body.api_key.strip(), timeout=30.0, max_retries=0)
         client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": "ping"}],
-            max_tokens=5,
+            model=model,
+            messages=[{"role": "user", "content": "Reply with the word ok."}],
+            # Reasoning tokens count toward this budget, so leave room beyond the reply.
+            max_completion_tokens=200,
+            **verification_engine.reasoning_kwargs(model, "low"),
         )
-    except (APIConnectionError, RateLimitError, APIStatusError):
-        return {"valid": False}
+    except (APIConnectionError, RateLimitError, APIStatusError) as exc:
+        if isinstance(exc, APIStatusError) and exc.status_code == 401:
+            return {"valid": False, "error": "That key did not work. Double-check it and try again."}
+        if isinstance(exc, RateLimitError):
+            # The key authenticated; it is just rate-limited right now.
+            return {"valid": True, "error": None}
+        _status, message = verification_engine.describe_groq_error(exc)
+        return {"valid": False, "error": message}
     except Exception:
-        return {"valid": False}
+        return {"valid": False, "error": "Could not test the key. Please try again."}
 
-    return {"valid": True}
+    return {"valid": True, "error": None}
 
 
 @app.post("/api/feedback")

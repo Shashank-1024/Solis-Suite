@@ -3,7 +3,7 @@
   "publisher": "optima-local",
   "displayName": "Optima",
   "description": "AI project spec governance and live drift detection for VS Code",
-  "version": "0.6.0",
+  "version": "0.9.1",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -61,6 +61,18 @@
       {
         "command": "optima.syncClaudeMd",
         "title": "Optima: Sync CLAUDE.md"
+      },
+      {
+        "command": "optima.runCommand",
+        "title": "Optima: Run Command..."
+      },
+      {
+        "command": "optima.registerWorkspace",
+        "title": "Optima: Register This Workspace"
+      },
+      {
+        "command": "optima.openChangeLog",
+        "title": "Optima: Open Change Log"
       }
     ],
     "configuration": {
@@ -69,22 +81,70 @@
         "optima.pythonPath": {
           "type": "string",
           "default": "",
-          "description": "Optional override for the Python executable path. Optima auto-detects this automatically — only set this if your installation is in a non-standard location."
+          "description": "Optional override for the Python executable that runs Optima. Normally found from the installer (~/.optima/install_location.txt); set this only for a non-standard install."
         },
         "optima.serverPath": {
           "type": "string",
           "default": "",
-          "description": "Optional override for the server.py path. Optima auto-detects this automatically — only set this if your installation is in a non-standard location."
+          "description": "Optional override for server.py; its folder is used as the Optima install (cli.py must be beside it). Set this only for a non-standard install."
         },
         "optima.liveCheckEnabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable live spec violation checking on file save"
+          "description": "Live Spec Monitor: when a source file is saved, check it against tech_stack.prohibited in trackpilot.yaml (no AI)"
         },
         "optima.liveCheckDebounceMs": {
           "type": "number",
-          "default": 500,
-          "description": "Milliseconds to wait after file save before running live check"
+          "default": 3000,
+          "minimum": 3000,
+          "description": "Milliseconds to wait after the last save before running the live check (minimum 3000)"
+        },
+        "optima.changeLog.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Change Log: record who changes which lines in registered projects (stored locally under ~/.optima/changelog). Per-project pause is in the sidebar."
+        },
+        "optima.changeLog.burstSeconds": {
+          "type": "number",
+          "default": 30,
+          "minimum": 1,
+          "description": "Change Log: consecutive changes by the same editor in the same file merge into one row until this many seconds pass without a change. Shared with the Claude Code hook and the MCP server."
+        },
+        "optima.changeLog.retentionDays": {
+          "type": "number",
+          "default": 90,
+          "minimum": 1,
+          "description": "Change Log: keep history for this many days (older rows are removed at startup)."
+        },
+        "optima.changeLog.snapshotCapMb": {
+          "type": "number",
+          "default": 200,
+          "minimum": 10,
+          "description": "Change Log: maximum total size of the local file snapshots used to compute line ranges (least recently written are removed first)."
+        },
+        "optima.changeLog.likelyMinLines": {
+          "type": "number",
+          "default": 3,
+          "minimum": 1,
+          "description": "Change Log: an in-editor change is labelled \"AI Agent (likely)\" only if one edit inserts or replaces at least this many lines (and the user was idle or the file was not active, and it was not a paste)."
+        },
+        "optima.changeLog.idleMs": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 0,
+          "description": "Change Log: milliseconds without keyboard or mouse selection activity before the user counts as idle in that editor."
+        },
+        "optima.changeLog.debounceMs": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 300,
+          "description": "Change Log: milliseconds after the last keystroke before an in-editor change is written to the log."
+        },
+        "optima.changeLog.diskSettleMs": {
+          "type": "number",
+          "default": 3000,
+          "minimum": 500,
+          "description": "Change Log: milliseconds to wait after a change on disk before attributing it (lets the Claude Code hook log it first)."
         }
       }
     }
@@ -92,13 +152,16 @@
   "scripts": {
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "package": "vsce package"
+    "package": "vsce package",
+    "test": "tsc -p ./ && node --test \"out/test/*.test.js\""
   },
   "dependencies": {
-    "js-yaml": "^4.1.0"
+    "js-yaml": "^4.1.0",
+    "markdown-it": "^14.3.3"
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",
+    "@types/markdown-it": "^14.2.0",
     "@types/node": "^20.19.43",
     "@types/vscode": "^1.85.0",
     "@vscode/vsce": "^2.22.0",

@@ -1,0 +1,420 @@
+{
+ "width": [
+  [
+   "abc",
+   3
+  ],
+  [
+   "東京",
+   4
+  ],
+  [
+   "🔴",
+   2
+  ],
+  [
+   "⚠️",
+   2
+  ],
+  [
+   "⚠",
+   1
+  ],
+  [
+   "é",
+   1
+  ],
+  [
+   "Ｆｕｌｌ",
+   8
+  ],
+  [
+   "",
+   0
+  ]
+ ],
+ "strip_inline": [
+  [
+   "**bold** and `code`",
+   "bold and code"
+  ],
+  [
+   "`**kwargs**` stays",
+   "**kwargs** stays"
+  ],
+  [
+   "__init__.py and __bold__.",
+   "__init__.py and bold."
+  ],
+  [
+   "a ** b ** c",
+   "a ** b ** c"
+  ],
+  [
+   "**a `b` c**",
+   "a b c"
+  ],
+  [
+   "``x ` y``",
+   "x ` y"
+  ],
+  [
+   "\\*\\*not bold\\*\\*",
+   "\\*\\*not bold\\*\\*"
+  ]
+ ],
+ "cases": [
+  {
+   "name": "normal table",
+   "input": "| Name | Age |\n|---|---|\n| Ann | 30 |\n| Bob | 4 |",
+   "tables": [
+    {
+     "headers": [
+      "Name",
+      "Age"
+     ],
+     "aligns": [
+      "",
+      ""
+     ],
+     "rows": [
+      [
+       "Ann",
+       "30"
+      ],
+      [
+       "Bob",
+       "4"
+      ]
+     ]
+    }
+   ],
+   "plain": "┌──────┬─────┐\n│ Name │ Age │\n├──────┼─────┤\n│ Ann  │ 30  │\n│ Bob  │ 4   │\n└──────┴─────┘",
+   "plain_ascii_narrow": "+------+-----+\n| Name | Age |\n+------+-----+\n| Ann  | 30  |\n| Bob  | 4   |\n+------+-----+"
+  },
+  {
+   "name": "alignment colons",
+   "input": "| L | C | R | N |\n|:---|:---:|---:|---|\n| left | mid | 7 | x |\n| a | b | 1234 | y |",
+   "tables": [
+    {
+     "headers": [
+      "L",
+      "C",
+      "R",
+      "N"
+     ],
+     "aligns": [
+      "left",
+      "center",
+      "right",
+      ""
+     ],
+     "rows": [
+      [
+       "left",
+       "mid",
+       "7",
+       "x"
+      ],
+      [
+       "a",
+       "b",
+       "1234",
+       "y"
+      ]
+     ]
+    }
+   ],
+   "plain": "┌──────┬─────┬──────┬───┐\n│ L    │  C  │    R │ N │\n├──────┼─────┼──────┼───┤\n│ left │ mid │    7 │ x │\n│ a    │  b  │ 1234 │ y │\n└──────┴─────┴──────┴───┘",
+   "plain_ascii_narrow": "L: left\nC: mid\nR: 7\nN: x\n\nL: a\nC: b\nR: 1234\nN: y"
+  },
+  {
+   "name": "escaped pipe",
+   "input": "| A | B |\n|---|---|\n| x \\| y | z |",
+   "tables": [
+    {
+     "headers": [
+      "A",
+      "B"
+     ],
+     "aligns": [
+      "",
+      ""
+     ],
+     "rows": [
+      [
+       "x | y",
+       "z"
+      ]
+     ]
+    }
+   ],
+   "plain": "┌───────┬───┐\n│ A     │ B │\n├───────┼───┤\n│ x | y │ z │\n└───────┴───┘",
+   "plain_ascii_narrow": "+-------+---+\n| A     | B |\n+-------+---+\n| x | y | z |\n+-------+---+"
+  },
+  {
+   "name": "pipe inside backticks",
+   "input": "| Cmd | Desc |\n|---|---|\n| `a|b` | pipe in code |\n| `` c|`d `` | double ticks |",
+   "tables": [
+    {
+     "headers": [
+      "Cmd",
+      "Desc"
+     ],
+     "aligns": [
+      "",
+      ""
+     ],
+     "rows": [
+      [
+       "`a|b`",
+       "pipe in code"
+      ],
+      [
+       "`` c|`d ``",
+       "double ticks"
+      ]
+     ]
+    }
+   ],
+   "plain": "┌──────┬──────────────┐\n│ Cmd  │ Desc         │\n├──────┼──────────────┤\n│ a|b  │ pipe in code │\n│ c|`d │ double ticks │\n└──────┴──────────────┘",
+   "plain_ascii_narrow": "Cmd:  a|b\nDesc: pipe in code\n\nCmd:  c|`d\nDesc: double ticks"
+  },
+  {
+   "name": "uneven columns",
+   "input": "| A | B | C |\n|---|---|---|\n| 1 |\n| 1 | 2 | 3 | 4 |\n| | x | |",
+   "tables": [
+    {
+     "headers": [
+      "A",
+      "B",
+      "C"
+     ],
+     "aligns": [
+      "",
+      "",
+      ""
+     ],
+     "rows": [
+      [
+       "1",
+       "",
+       ""
+      ],
+      [
+       "1",
+       "2",
+       "3"
+      ],
+      [
+       "",
+       "x",
+       ""
+      ]
+     ]
+    }
+   ],
+   "plain": "┌───┬───┬───┐\n│ A │ B │ C │\n├───┼───┼───┤\n│ 1 │   │   │\n│ 1 │ 2 │ 3 │\n│   │ x │   │\n└───┴───┴───┘",
+   "plain_ascii_narrow": "+---+---+---+\n| A | B | C |\n+---+---+---+\n| 1 |   |   |\n| 1 | 2 | 3 |\n|   | x |   |\n+---+---+---+"
+  },
+  {
+   "name": "emoji and CJK width",
+   "input": "| Name | Status |\n|---|---|\n| 東京 | 🔴 down |\n| abc | ok |\n| ⚠️ | warn |",
+   "tables": [
+    {
+     "headers": [
+      "Name",
+      "Status"
+     ],
+     "aligns": [
+      "",
+      ""
+     ],
+     "rows": [
+      [
+       "東京",
+       "🔴 down"
+      ],
+      [
+       "abc",
+       "ok"
+      ],
+      [
+       "⚠️",
+       "warn"
+      ]
+     ]
+    }
+   ],
+   "plain": "┌──────┬─────────┐\n│ Name │ Status  │\n├──────┼─────────┤\n│ 東京 │ 🔴 down │\n│ abc  │ ok      │\n│ ⚠️   │ warn    │\n└──────┴─────────┘",
+   "plain_ascii_narrow": "+------+---------+\n| Name | Status  |\n+------+---------+\n| 東京 | 🔴 down |\n| abc  | ok      |\n| ⚠️   | warn    |\n+------+---------+"
+  },
+  {
+   "name": "text with no table",
+   "input": "Just text with a | pipe\nand **bold** plus `code` and __init__.py\n---\n| not | a table |",
+   "tables": [],
+   "plain": "Just text with a | pipe\nand bold plus code and __init__.py\n---\n| not | a table |",
+   "plain_ascii_narrow": "Just text with a | pipe\nand bold plus code and __init__.py\n---\n| not | a table |"
+  },
+  {
+   "name": "two tables in one output",
+   "input": "Intro **text**\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nMiddle line\n\n| C |\n|:-:|\n| **x** |\n\nEnd",
+   "tables": [
+    {
+     "headers": [
+      "A",
+      "B"
+     ],
+     "aligns": [
+      "",
+      ""
+     ],
+     "rows": [
+      [
+       "1",
+       "2"
+      ]
+     ]
+    },
+    {
+     "headers": [
+      "C"
+     ],
+     "aligns": [
+      "center"
+     ],
+     "rows": [
+      [
+       "**x**"
+      ]
+     ]
+    }
+   ],
+   "plain": "Intro text\n\n┌───┬───┐\n│ A │ B │\n├───┼───┤\n│ 1 │ 2 │\n└───┴───┘\n\nMiddle line\n\n┌───┐\n│ C │\n├───┤\n│ x │\n└───┘\n\nEnd",
+   "plain_ascii_narrow": "Intro text\n\n+---+---+\n| A | B |\n+---+---+\n| 1 | 2 |\n+---+---+\n\nMiddle line\n\n+---+\n| C |\n+---+\n| x |\n+---+\n\nEnd"
+  },
+  {
+   "name": "no outer pipes",
+   "input": "a | b\n--- | ---\n1 | 2",
+   "tables": [
+    {
+     "headers": [
+      "a",
+      "b"
+     ],
+     "aligns": [
+      "",
+      ""
+     ],
+     "rows": [
+      [
+       "1",
+       "2"
+      ]
+     ]
+    }
+   ],
+   "plain": "┌───┬───┐\n│ a │ b │\n├───┼───┤\n│ 1 │ 2 │\n└───┴───┘",
+   "plain_ascii_narrow": "+---+---+\n| a | b |\n+---+---+\n| 1 | 2 |\n+---+---+"
+  },
+  {
+   "name": "table inside fence ignored",
+   "input": "```\n| A | B |\n|---|---|\n| 1 | 2 |\n```",
+   "tables": [],
+   "plain": "```\n| A | B |\n|---|---|\n| 1 | 2 |\n```",
+   "plain_ascii_narrow": "```\n| A | B |\n|---|---|\n| 1 | 2 |\n```"
+  },
+  {
+   "name": "body ends at heading; pipeless line is a row",
+   "input": "| A | B |\n|---|---|\n| 1 | 2 |\nloose line\n## Next\ntext",
+   "tables": [
+    {
+     "headers": [
+      "A",
+      "B"
+     ],
+     "aligns": [
+      "",
+      ""
+     ],
+     "rows": [
+      [
+       "1",
+       "2"
+      ],
+      [
+       "loose line",
+       ""
+      ]
+     ]
+    }
+   ],
+   "plain": "┌────────────┬───┐\n│ A          │ B │\n├────────────┼───┤\n│ 1          │ 2 │\n│ loose line │   │\n└────────────┴───┘\n## Next\ntext",
+   "plain_ascii_narrow": "+------------+---+\n| A          | B |\n+------------+---+\n| 1          | 2 |\n| loose line |   |\n+------------+---+\n## Next\ntext"
+  },
+  {
+   "name": "separator column mismatch is not a table",
+   "input": "| A | B |\n|---|\n| 1 | 2 |",
+   "tables": [],
+   "plain": "| A | B |\n|---|\n| 1 | 2 |",
+   "plain_ascii_narrow": "| A | B |\n|---|\n| 1 | 2 |"
+  },
+  {
+   "name": "table directly after a paragraph line",
+   "input": "Heading text\n| A |\n|---|\n| 1 |",
+   "tables": [
+    {
+     "headers": [
+      "A"
+     ],
+     "aligns": [
+      ""
+     ],
+     "rows": [
+      [
+       "1"
+      ]
+     ]
+    }
+   ],
+   "plain": "Heading text\n┌───┐\n│ A │\n├───┤\n│ 1 │\n└───┘",
+   "plain_ascii_narrow": "Heading text\n+---+\n| A |\n+---+\n| 1 |\n+---+"
+  },
+  {
+   "name": "wide table switches to records",
+   "input": "| Project | Path | Spec files | Confidence |\n|---|---|---|---|\n| Optima | C:\\Users\\me\\Optima | trackpilot.yaml, README.md, Optima_spec.md | high |\n| Weave | C:\\Users\\me\\Weave | none | low |",
+   "tables": [
+    {
+     "headers": [
+      "Project",
+      "Path",
+      "Spec files",
+      "Confidence"
+     ],
+     "aligns": [
+      "",
+      "",
+      "",
+      ""
+     ],
+     "rows": [
+      [
+       "Optima",
+       "C:\\Users\\me\\Optima",
+       "trackpilot.yaml, README.md, Optima_spec.md",
+       "high"
+      ],
+      [
+       "Weave",
+       "C:\\Users\\me\\Weave",
+       "none",
+       "low"
+      ]
+     ]
+    }
+   ],
+   "plain": "Project:    Optima\nPath:       C:\\Users\\me\\Optima\nSpec files: trackpilot.yaml, README.md, Optima_spec.md\nConfidence: high\n\nProject:    Weave\nPath:       C:\\Users\\me\\Weave\nSpec files: none\nConfidence: low",
+   "plain_max_width": 60
+  }
+ ]
+}

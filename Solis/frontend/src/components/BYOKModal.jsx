@@ -16,7 +16,7 @@ export default function BYOKModal({ onClose, onSaved }) {
     try {
       const testRes = await api.post('/api/test-groq-key', { api_key: apiKey })
       if (!testRes.data.valid) {
-        setError('That key did not work. Double-check it and try again.')
+        setError(testRes.data.error || 'That key did not work. Double-check it and try again.')
         setTesting(false)
         return
       }

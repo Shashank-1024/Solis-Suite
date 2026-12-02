@@ -56,10 +56,8 @@ def verify(body: VerifyRequest):
     try:
         result = verification_engine.analyze(body.requirement, body.code)
     except (APIConnectionError, RateLimitError, APIStatusError) as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Verification service temporarily unavailable. Please try again in a moment.",
-        ) from exc
+        status, message = verification_engine.describe_groq_error(exc)
+        raise HTTPException(status_code=status, detail=message) from None
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -97,10 +95,8 @@ def generate_correction_prompt(body: CorrectionRequest):
             body.requirement, body.code, body.issues
         )
     except (APIConnectionError, RateLimitError, APIStatusError) as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Verification service temporarily unavailable. Please try again in a moment.",
-        ) from exc
+        status, message = verification_engine.describe_groq_error(exc)
+        raise HTTPException(status_code=status, detail=message) from None
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 

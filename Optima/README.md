@@ -26,6 +26,58 @@ In v0.9, Optima adds **spec intelligence** — five MCP tools that analyse how w
 
 ---
 
+## Change Log (v0.12)
+
+Optima keeps a local record of **who changed which lines of which file** in every registered project:
+
+| Sr. no. | Editor | Date & time | File | Lines | Lines +/− |
+|---|---|---|---|---|---|
+| 1 | AI Agent (Claude Code) | 02 Dec 2026, 16:12 | src/api/users.py | 12–18, 40 | +12 −3 |
+| 2 | User | 02 Dec 2026, 16:05 | README.md | 3 | +1 −1 |
+| 3 | AI Agent (likely) | 02 Dec 2026, 15:58 | src/db.py | new (1–42) | +42 −0 |
+
+See it with `optima: change log for <project>` (filters: `editor` = user / ai / confirmed / likely / claude / mcp, `file`, `since`, `until`, `limit`), in the VS Code sidebar's **CHANGE LOG** section, or in the full log panel (**Optima: Open Change Log**: filters, CSV export, click a row to open the file at that line).
+
+### How attribution works
+
+| Editor | How Optima knows | Confirmed? |
+|---|---|---|
+| **AI Agent (Claude Code)** | A Claude Code hook (`hooks/claude_change_hook.py`) runs after every Edit / Write / NotebookEdit and records the change. | yes |
+| **AI Agent (via MCP)** | An Optima tool wrote the file (update_section, add_decision, sync_agent, export_spec, ...) while running as the MCP server, i.e. for an agent. | yes |
+| **User** | Typed, pasted, undone or formatted in VS Code; files created / deleted / renamed from VS Code; Optima tools run through `cli.py` (the extension or a person). | yes |
+| **AI Agent (likely)** | Inferred by the VS Code extension: an in-editor edit that inserts or replaces 3+ lines at once while the file is not the active editor or there was no keyboard/mouse activity in it for 2 s, and is not equal to the clipboard (a paste); or a change on disk that no confirmed source logged (matched by content hash after 3 s). | no, shown with a "likely" tag |
+
+- **One row per burst**: consecutive changes by the same editor in the same file merge into one row until 30 s pass without a change (setting `optima.changeLog.burstSeconds`), the file changes, or the editor changes. Lines are post-change line numbers.
+- **Not edits**: git operations (checkout, merge, rebase, reset, pull...) — changes on disk during one and for 3 s after are ignored. Format on save counts as part of the user's edit.
+- **Never logged**: files ignored by the project's `.gitignore`, `.git/`, `node_modules`, `venv` / `.venv`, `dist`, `build`, `__pycache__`, binary files, files over 1 MB, anything under `~/.optima`.
+
+### Set up
+
+1. Install the Claude Code hook once (covers every project; edits outside registered, tracked projects are ignored):
+
+   ```
+   venv\Scripts\python.exe cli.py --tool install_change_hook --args "{\"scope\": \"user\"}"
+   ```
+
+   (or `optima: install change hook`, or the banner in the VS Code sidebar). It merges into `~/.claude/settings.json` (backed up first; your other hooks and settings are kept; running it twice changes nothing). `uninstall_change_hook` removes only Optima's entries. Use `"scope": "project", "project": "<name>"` to install into one project's `.claude/settings.local.json` instead.
+2. Keep VS Code open with the Optima extension for User and "likely" detection.
+
+### Privacy and control
+
+- Everything stays on this computer: `~/.optima/changelog/<project-id>/log.jsonl` (append-only, one JSON object per change) plus snapshots of tracked text files used to compute line numbers (`snapshots/`, capped at 200 MB, least recently written evicted first). **The log holds metadata only** (paths, line numbers, counts, content hashes, session ids), never code.
+- History older than 90 days is removed at startup (`optima.changeLog.retentionDays`).
+- Pause a project: sidebar **Pause**, or `optima: pause tracking for <project>` (`set_change_tracking`). Resume the same way. Turn it off everywhere with the `optima.changeLog.enabled` setting.
+- Delete a project's history and snapshots: **Clear history** in the full log, or `optima: clear change log for <project>`.
+
+### Limitations
+
+- VS Code must be open (with the Optima extension) for **User** and **"likely"** detection. Without it, only Claude Code (hook) and Optima's own writes are recorded.
+- Edits made in other editors or tools outside VS Code show up as **AI Agent (likely)** — the extension only sees that the file changed on disk.
+- Accepting a Copilot inline suggestion counts as **User** (it is a keyboard action in the active editor).
+- Only Claude Code has confirmed attribution for now; other agents (Copilot agent mode, Cline, Cursor...) are detected as "likely".
+- Changes made while VS Code was closed and not by Claude Code are not attributed: snapshots are refreshed silently when VS Code starts.
+- The first Claude Code edit of a file that has no snapshot yet still gets exact lines (the hook snapshots the file just before the edit). A change to a file Optima has never seen is logged with Lines = "unknown".
+
 ## Spec Intelligence (v0.9)
 
 Five new MCP tools for spec analysis:
@@ -41,6 +93,8 @@ Five new MCP tools for spec analysis:
 The **Intelligence** page in the web dashboard shows the same analysis visually with a health score ring, five coverage bars, a conflict list, and a "Run Analysis" button that suggests missing constraints.
 
 `get_session_context` now includes a brief spec intelligence snapshot so Claude always sees the current coverage score and any prohibited-tech alerts at session start.
+
+**How tech is checked (v0.12.1).** `tech_stack.required` / `prohibited` items are looked up in `tech_aliases.py`, a table mapping each technology to the evidence that proves it is used: package names in `requirements*.txt`, `pyproject.toml`, `setup.py` and `package.json` (anywhere in the tree, e.g. `backend/requirements.txt`), config files (`docker-compose.yml`, `compose.yaml`, `tsconfig.json`), source extensions, import statements, and URL schemes (`postgresql://`). Versions and parentheses are ignored ("PostgreSQL 15" → postgresql). A table entry is reported **found** or **missing**. Anything not in the table (prose such as "blocking I/O in tool handlers") falls back to a whole-word text search and is reported **unverified**: it is shown with its evidence but not counted in the score. If every item in a category is unverified the category scores 10/20. To teach Optima a new technology, add an entry to `tech_aliases.py`.
 
 ---
 
@@ -121,35 +175,26 @@ optima: install sync hook for MyProject
 
 Once the hook is installed, every `git commit` automatically regenerates all agent configs that already exist. Configs are not auto-created for projects that have never been synced — run `sync all agents` first.
 
+**Backups.** Before overwriting an existing config whose content changes, `sync_agent`, `sync_all_agents` and auto-sync copy it to `~/.optima/backups/<project>_<file>_<timestamp><ext>` (e.g. `Optima_CLAUDE_20261202_210501.md`). Re-syncing an unchanged spec makes no backup. Each file opens with a summary built from `project.name`, `project.description` and the first `goals.primary` entry; sections with nothing in the spec are left out.
+
 The file watcher also auto-syncs agent configs when you save `trackpilot.yaml`, without needing a commit.
 
 ---
 
 ## Quick start
 
-**1. Run the installer** (creates a virtual environment and prints the config to paste):
+**1. Run the installer.** It needs Python 3.12 (3.11 and 3.13 also work). On Windows it uses `py -3.12`; if that is missing it tells you to run `py install 3.12`.
 
 ```
-install.bat
+install.bat            (Windows)
+./install.sh           (macOS / Linux)
 ```
 
-**2. Add the printed JSON** to your Claude Code MCP config:
+It creates `venv`, installs `requirements.txt` and `dashboard/requirements.txt`, records the install folder in `~/.optima/install_location.txt` (used by the VS Code extension), and registers Optima with Claude Code if the `claude` command is available. Claude Code is optional: without it, use the VS Code extension or `cli.py`. Add `--dry-run` to see every step without changing anything, or `--rebuild` to rebuild a venv made with another Python version.
 
-```
-Settings → Developer → Edit Config
-```
+**2. Check it works:** `venv\Scripts\python.exe cli.py health` (macOS/Linux: `venv/bin/python cli.py health`).
 
-Paste this inside the `"mcpServers"` object (use the exact paths printed by `install.bat`):
-
-```json
-"optima": {
-  "command": "C:\\Users\\YourName\\Optima\\venv\\Scripts\\python.exe",
-  "args": ["C:\\Users\\YourName\\Optima\\server.py"],
-  "transport": "stdio"
-}
-```
-
-**3. Restart Claude Code.** All Optima tools will be available immediately.
+**3. With Claude Code:** restart it. All Optima tools will be available immediately. If the installer skipped registration, run the `claude mcp add optima ...` command it printed.
 
 **4. Register your first project:**
 
@@ -337,14 +382,13 @@ Optima finds and combines all of the following — you do not need to migrate an
 | Priority | File | How it's parsed |
 |----------|------|-----------------|
 | 1 (highest) | `trackpilot.yaml` | Full structured parse — all sections extracted |
-| 2 | `CLAUDE.md` | Markdown headings extracted as sections (`## Rules` → constraints) |
-| 3 | `AGENTS.md` | Markdown headings extracted as sections |
-| 4 | `README.md` | Markdown headings extracted as sections |
-| 5 | `requirements.md`, `REQUIREMENTS.md`, `spec.md`, `SPEC.md` | Markdown headings |
-| 6 | `docs/*.md` | All `.md` files inside a `docs/` folder |
-| 7 | Any `.md` / `.txt` in project root whose filename contains `spec`, `requirements`, `constraints`, `brief`, or `scope` | Markdown/text parse |
-| 8 | `package.json` | Extracts `description`, `dependencies`, `devDependencies`, `scripts` |
-| 9 | `pyproject.toml` | Extracts project name, description, dependencies |
+| 2 | `README.md` | Markdown headings extracted as sections |
+| 3 | `spec.md`, `requirements.md` (project root) | Markdown headings |
+| 4 | Any other `.md` in the project root or `docs/` whose name contains `spec`, `requirements`, `scope` or `prd` (e.g. `api_spec.md`, `docs/PRD.md`) | Markdown headings |
+| 5 | `package.json` | Extracts `description`, `dependencies`, `devDependencies`, `scripts` |
+| 6 | `pyproject.toml`, `setup.py` | Extracts project name, description, dependencies |
+
+Other docs (diagnostic notes, changelogs) and `requirements.txt` are not spec sources. `CLAUDE.md`, `AGENTS.md`, `.cursorrules` and `.antigravity` are generated by Optima, so they are not read back as sources, except by `update_spec_from_readme`, which imports an existing `CLAUDE.md` / `AGENTS.md` into a new `trackpilot.yaml`. Neither is `export_spec`'s markdown output: it starts with `<!-- generated by optima export_spec -->`, and any file with that first line is skipped. Exports from before v0.12.1 (no marker) are skipped when they are named `*_spec.md` and carry export_spec's `> Generated by Optima v…` header.
 
 When multiple sources are found, they are **all loaded and merged**. Every piece of content is labelled with its source filename.
 
@@ -663,6 +707,7 @@ Export the full project spec as a formatted file saved to the project root.
 
 **Markdown export (`format="markdown"`):**
 - Filename: `{project_name}_spec.md`
+- First line is `<!-- generated by optima export_spec -->`, so spec discovery never reads the export back as a source
 - Includes a table of contents with anchor links
 - Decisions formatted as a markdown table (Decision / Reason / Date / Made By)
 - All sections: Goals, Tech Stack, Architecture, Scope, API Contracts, Conventions, Notes
@@ -715,7 +760,13 @@ Create `C:\Users\malva\Optima\.env` with this content:
 
 ```
 GROQ_API_KEY=gsk_your_key_here
+# Optional: which Groq model to use (default: openai/gpt-oss-120b).
+# If Groq retires a model, change this line; no code change is needed.
+# Current models: https://console.groq.com/docs/models
+# GROQ_MODEL=openai/gpt-oss-120b
 ```
+
+See `.env.example` for a template.
 
 ### 3. Re-run install.bat
 
@@ -752,7 +803,7 @@ Run AI drift detection on the most recent N commits of a project.
 **How it works:**
 - Reads commit info from `.git/logs/HEAD` and `.git/COMMIT_EDITMSG` (no subprocess)
 - Uses recently modified source files (last 10 minutes) as a proxy for what changed
-- Sends the diff and full project spec to Groq (llama-3.3-70b-versatile)
+- Sends the diff and full project spec to Groq (model from `GROQ_MODEL`, default `openai/gpt-oss-120b`)
 - Saves the result to `~/.claude/optima_drift_log.json`
 - Returns a formatted report with violation details and fix suggestions
 
@@ -923,8 +974,7 @@ optima: post-commit hook for OutreachOS
 - Run `health_check()` — it will show whether watchdog is available
 
 **`tomllib` not found**
-- On Python < 3.11, `tomli` is installed automatically from `requirements.txt`
-- If `pyproject.toml` parsing still fails, run: `venv\Scripts\pip install tomli`
+- Optima needs Python 3.11+, where `tomllib` is built in. Re-run the installer; it offers to rebuild a venv made with an older Python.
 
 ---
 

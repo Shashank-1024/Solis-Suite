@@ -2,8 +2,39 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { OptimaClient, Violation } from './optima_client';
+import * as yaml from 'js-yaml';
 import { OptimaStatusBar } from './status_bar';
+import {
+  CATEGORY_ORDER, LiveViolation, OptimaRunner, RunResult, ToolInfo, findRegisteredProject, readRegistry,
+} from './optimaRunner';
+import {
+  CANCELLED, defaultForParam, describeError, executeTool, getTool, preflight, registerWorkspace, runNamedTool,
+  workspaceInfo,
+} from './commands';
+import { renderMarkdown } from './markdownRender';
+import { MARKDOWN_CSS, openFormattedPanel, openLinkFromWebview } from './markdownView';
+import { ChangeLogPanel } from './changeLogView';
+import { sidebarData } from './changeLogRows';
+import { isTracked, loadRegistry } from './changelogCore';
+import { changeHookInstalled } from './changeTracking';
+
+interface SidebarMessage {
+  type: string;
+  eventId?: string;
+  tool?: string;
+  args?: unknown;
+  force?: boolean;
+  text?: string;
+  href?: string;
+  title?: string;
+}
+
+/** Output payload for the webview: raw markdown (for Raw view and Copy) plus host-rendered HTML. */
+interface RenderedOutput {
+  raw: string;
+  html: string;
+  title: string;
+}
 
 interface RegistryProject {
   path: string;
@@ -35,12 +66,24 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   private _projectName: string | null = null;
   private _projectPath: string | null = null;
   private readonly _outputChannel: vscode.OutputChannel;
+  private _cmdRunning = false;
+  private _globalState: vscode.Memento | null = null;
+  private static readonly HOOK_BANNER_KEY = 'optima.changeLog.hookBannerDismissed';
+
+  /** Memento for one-time UI state (the Claude Code hook banner). Set by extension.ts. */
+  setGlobalState(state: vscode.Memento): void { this._globalState = state; }
 
   constructor(
-    private readonly _client: OptimaClient,
     private readonly _statusBar: OptimaStatusBar,
+    private readonly _runner: OptimaRunner,
+    outputChannel: vscode.OutputChannel,
   ) {
-    this._outputChannel = vscode.window.createOutputChannel('Optima');
+    this._outputChannel = outputChannel;
+  }
+
+  /** Log an unexpected failure to the Optima output channel (never swallow it). */
+  logError(context: string, e: unknown): void {
+    this._outputChannel.appendLine(`[Optima] ${context} failed: ${describeError(e)}`);
   }
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -51,11 +94,20 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     webviewView.onDidDispose(() => { this._view = undefined; });
 
     webviewView.onDidChangeVisibility(() => {
-      if (webviewView.visible) { this.refresh().catch(() => undefined); }
+      if (webviewView.visible) { this.refresh().catch((e) => this.logError('Sidebar refresh', e)); }
     });
 
-    webviewView.webview.onDidReceiveMessage(async (msg: { type: string; eventId?: string }) => {
+    webviewView.webview.onDidReceiveMessage((msg: SidebarMessage) => {
+      this._handleMessage(msg).catch((e) => this.logError(`Sidebar action '${msg.type}'`, e));
+    });
+  }
+
+  private async _handleMessage(msg: SidebarMessage): Promise<void> {
+    {
       switch (msg.type) {
+        case 'webviewError':
+          this._outputChannel.appendLine(`[Optima] Sidebar script error: ${msg.text ?? 'unknown'}`);
+          break;
         case 'webviewReady':
           this._outputChannel.appendLine('[Optima] webviewReady received — running refresh');
           await this.refresh();
@@ -79,8 +131,138 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         case 'reloadWindow':
           vscode.commands.executeCommand('workbench.action.reloadWindow');
           break;
+        // --- Commands section (agent-free tool runner) ---
+        case 'cmdLoadTools':
+          await this._sendTools(!!msg.force);
+          break;
+        case 'cmdRun':
+          if (msg.tool) { await this._runFromSidebar(msg.tool, msg.args, false); }
+          break;
+        case 'cmdQuick':
+          if (msg.tool) { await this._runFromSidebar(msg.tool, {}, true); }
+          break;
+        case 'registerWorkspace':
+          await this.registerWorkspace();
+          break;
+        case 'copyText':
+          if (typeof msg.text === 'string') {
+            await vscode.env.clipboard.writeText(msg.text);
+            vscode.window.setStatusBarMessage('Optima: output copied', 2000);
+          }
+          break;
+        case 'openLink':
+          openLinkFromWebview(msg.href);
+          break;
+        // --- Change Log section ---
+        case 'clToggle':        await this._toggleTracking(); break;
+        case 'clOpenFull':      this.openChangeLog(); break;
+        case 'clInstallHook':   await this._installChangeHook(); break;
+        case 'clDismissBanner':
+          await this._globalState?.update(SidebarProvider.HOOK_BANNER_KEY, true);
+          this.updateChangeLog();
+          break;
+        case 'clOpenFile':
+          if (typeof msg.text === 'string' && this._projectPath) {
+            await this._openFileAt(path.join(this._projectPath, msg.text), Number(msg.title) || 1);
+          }
+          break;
+        case 'openPanel':
+          if (typeof msg.text === 'string') {
+            openFormattedPanel(typeof msg.title === 'string' && msg.title ? msg.title : 'Output', msg.text);
+          }
+          break;
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Commands section
+  // ---------------------------------------------------------------------------
+
+  /** Register the open workspace (InputBox for name), then refresh the sidebar. */
+  async registerWorkspace(): Promise<void> {
+    const result = await registerWorkspace(this._runner, this._outputChannel);
+    if (result) {
+      this._postResult(result);
+      await this.refresh();
+    }
+  }
+
+  private _sendRegistration(): void {
+    const ws = workspaceInfo();
+    this._post('registration', {
+      hasWorkspace: !!ws.folder,
+      registered: !!ws.registeredName,
+      name: ws.registeredName,
+      folder: ws.folder,
+      folderName: ws.folderName,
     });
+  }
+
+  private async _sendTools(force: boolean): Promise<void> {
+    const ws = workspaceInfo();
+    try {
+      const tools = await this._runner.listTools(force);
+      const order = (c: string) => { const i = CATEGORY_ORDER.indexOf(c); return i < 0 ? CATEGORY_ORDER.length : i; };
+      const sorted = [...tools].sort((a, b) => order(a.category) - order(b.category));
+      const prefills: Record<string, Record<string, string>> = {};
+      for (const t of sorted) {
+        const m: Record<string, string> = {};
+        for (const p of t.params) {
+          const v = defaultForParam(t, p, ws);
+          if (v !== undefined) { m[p.name] = v; }
+        }
+        prefills[t.name] = m;
+      }
+      const view = sorted.map(t => ({
+        ...t,
+        summary: t.description.split(/\n\s*\n/)[0].replace(/\s+/g, ' ').trim(),
+      }));
+      this._post('cmdTools', { tools: view, prefills, error: null });
+    } catch (e) {
+      this._post('cmdTools', { tools: [], prefills: {}, error: describeError(e) });
+    }
+  }
+
+  private async _runFromSidebar(name: string, rawArgs: unknown, quick: boolean): Promise<void> {
+    const fail = (error: string, cancelled = false) =>
+      this._post('cmdResult', { ok: false, tool: name, output: '', error, duration_ms: 0, cancelled });
+    if (this._cmdRunning) { fail('Another Optima command is still running.'); return; }
+    this._cmdRunning = true;
+    try {
+      let tool: ToolInfo;
+      try {
+        tool = await getTool(this._runner, name);
+      } catch (e) {
+        fail(describeError(e));
+        return;
+      }
+      const args: Record<string, unknown> = {};
+      if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+        Object.assign(args, rawArgs as Record<string, unknown>);
+      }
+      if (quick) {
+        const ws = workspaceInfo();
+        for (const p of tool.params.filter(x => x.required)) {
+          const v = defaultForParam(tool, p, ws);
+          if (v === undefined) {
+            fail(`Open a project folder in VS Code to run ${name}.`);
+            return;
+          }
+          args[p.name] = v;
+        }
+      }
+      const blocked = await preflight(this._runner, tool, this._outputChannel);
+      if (blocked) { fail(blocked, blocked === CANCELLED); return; }
+      this._post('cmdRunning', { tool: name });
+      const result: RunResult = await executeTool(this._runner, tool, args, this._outputChannel);
+      this._postResult(result);
+      if (tool.writes) { await this.refresh(); }
+    } catch (e) {
+      fail(describeError(e));
+    } finally {
+      this._cmdRunning = false;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -89,6 +271,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
   async refresh(): Promise<void> {
     this._detectProject();
+    this._sendRegistration();
+    void this._sendTools(false);
+    this.updateChangeLog();
     if (!this._projectName || !this._projectPath) {
       this._post('updateSpec', null);
       this._statusBar.setNoProject();
@@ -102,102 +287,121 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   private async _loadSpec(): Promise<void> {
     this._outputChannel.appendLine('[Optima] _loadSpec start — path: ' + this._projectPath);
     try {
-      const specPath = path.join(this._projectPath!, 'trackpilot.yaml');
-      this._outputChannel.appendLine('[Optima] Looking for spec at: ' + specPath);
-      const spec = await this._client.getSpecJson(this._projectPath!);
+      const spec = this._readSpecYaml(this._projectPath!);
       this._outputChannel.appendLine('[Optima] spec keys found: ' + Object.keys(spec).join(', '));
       this._post('updateSpec', { name: this._projectName, path: this._projectPath, spec });
-      this._outputChannel.appendLine('[Optima] postMessage sent: updateSpec');
-      setTimeout(() => {
-        this._view?.webview.postMessage({ type: 'ping', data: 'hello' });
-        this._outputChannel.appendLine('[Optima] ping sent');
-      }, 500);
       this._loadDriftHistory();
       this._statusBar.setClean(this._projectName!);
     } catch (e) {
-      this._outputChannel.appendLine('[Optima] _loadSpec ERROR: ' + (e as Error).message);
-      this._post('updateOutput', `Error loading spec: ${e}`);
+      this.logError('Loading spec', e);
+      this._output(`Error loading spec: ${describeError(e)}`);
     }
   }
 
-  async runDriftCheck(): Promise<void> {
-    if (!this._projectName) { this._post('updateOutput', 'No project detected.'); return; }
-    this._statusBar.setScanning(this._projectName);
-    this._post('updateOutput', 'Running drift check...');
-    try {
-      const result = await this._client.detectDrift(this._projectName);
-      this._post('updateOutput', result);
-      this._loadDriftHistory();
-      const hasViolations = result.toLowerCase().includes('violation') && !result.toLowerCase().includes('no violation');
-      if (hasViolations) {
-        this._statusBar.setWarning(this._projectName, 1);
-      } else {
-        this._statusBar.setClean(this._projectName);
+  /**
+   * Read trackpilot.yaml for the sidebar's spec explorer (display only; never written here).
+   * A missing file gives {}; a file that does not parse is reported and gives {}.
+   */
+  private _readSpecYaml(projectPath: string): Record<string, unknown> {
+    for (const fname of ['trackpilot.yaml', 'trackpilot.yml']) {
+      const fpath = path.join(projectPath, fname);
+      if (!fs.existsSync(fpath)) { continue; }
+      try {
+        const data = yaml.load(fs.readFileSync(fpath, 'utf8'));
+        return data && typeof data === 'object' && !Array.isArray(data) ? data as Record<string, unknown> : {};
+      } catch (e) {
+        this.logError(`Parsing ${fpath}`, e);
+        return {};
       }
+    }
+    return {};
+  }
+
+  /**
+   * Run one of the sidebar's tool buttons through cli.py and show the result (rendered
+   * markdown in OUTPUT, plain text in the output channel). Returns null if not run.
+   */
+  private async _runTool(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<RunResult | null> {
+    let result: RunResult | null;
+    try {
+      result = await runNamedTool(this._runner, name, args, this._outputChannel);
     } catch (e) {
-      this._post('updateOutput', `Drift check failed: ${e}`);
-      this._statusBar.setClean(this._projectName);
+      this.logError(name, e);
+      this._output(`${name} failed: ${describeError(e)}`, name);
+      return null;
+    }
+    if (!result) { return null; }
+    this._output(result.ok ? result.output : `Error: ${result.error ?? 'unknown error'}`, name);
+    return result;
+  }
+
+  private _noProject(): boolean {
+    if (this._projectName && this._projectPath) { return false; }
+    this._output('No registered Optima project for this workspace. Register it first.');
+    return true;
+  }
+
+  async runDriftCheck(): Promise<void> {
+    if (this._noProject()) { return; }
+    const pname = this._projectName!;
+    this._statusBar.setScanning(pname);
+    const result = await this._runTool('detect_drift', { project: pname, commits: 1 });
+    this._loadDriftHistory();
+    const text = result?.ok ? result.output.toLowerCase() : '';
+    if (text.includes('violation') && !text.includes('no violation')) {
+      this._statusBar.setWarning(pname, 1);
+    } else {
+      this._statusBar.setClean(pname);
     }
   }
 
   async loadSessionContext(): Promise<void> {
-    if (!this._projectName) { this._post('updateOutput', 'No project detected.'); return; }
-    this._post('updateOutput', 'Loading session context...');
-    try {
-      const result = await this._client.getSessionContext(this._projectName);
-      this._post('updateOutput', result);
-    } catch (e) {
-      this._post('updateOutput', `Error: ${e}`);
-    }
+    if (this._noProject()) { return; }
+    await this._runTool('get_session_context', { project: this._projectName });
   }
 
   async validateSpec(): Promise<void> {
-    if (!this._projectPath) { this._post('updateOutput', 'No project detected.'); return; }
-    this._post('updateOutput', 'Validating spec...');
-    try {
-      const result = await this._client.validateSpec(this._projectPath);
-      this._post('updateOutput', result);
-    } catch (e) {
-      this._post('updateOutput', `Validation error: ${e}`);
-    }
+    if (this._noProject()) { return; }
+    await this._runTool('validate_spec', { project_path: this._projectName });
   }
 
   async exportSpec(): Promise<void> {
-    if (!this._projectName) { this._post('updateOutput', 'No project detected.'); return; }
-    this._post('updateOutput', 'Exporting spec as Markdown...');
-    try {
-      const result = await this._client.exportSpec(this._projectName, 'markdown');
-      this._post('updateOutput', result);
-    } catch (e) {
-      this._post('updateOutput', `Export failed: ${e}`);
-    }
+    if (this._noProject()) { return; }
+    await this._runTool('export_spec', { project: this._projectName, format: 'markdown' });
   }
 
+  /**
+   * Regenerate CLAUDE.md with sync_agent (the agent-config generator). sync_agent itself backs
+   * up an existing CLAUDE.md to ~/.optima/backups when its content changes, and says so in
+   * its output, so the extension does not make a copy of its own.
+   */
   async syncClaudeMd(): Promise<void> {
-    if (!this._projectName) { this._post('updateOutput', 'No project detected.'); return; }
-    this._post('updateOutput', 'Syncing CLAUDE.md...');
-    try {
-      const result = await this._client.exportSpec(this._projectName, 'claudemd');
-      this._post('updateOutput', result);
-    } catch (e) {
-      this._post('updateOutput', `Sync failed: ${e}`);
-    }
+    if (this._noProject()) { return; }
+    const result = await this._runTool('sync_agent', { project: this._projectName, agent: 'claude' });
+    if (result?.ok) { await this.refresh(); }
   }
 
-  updateLiveViolations(violations: Violation[]): void {
+  updateLiveViolations(violations: LiveViolation[]): void {
     this._post('updateLiveViolations', violations);
   }
 
+  /** After a commit: run detect_drift without prompts and log the result. */
   async onNewCommit(): Promise<void> {
     if (!this._projectName) { return; }
-    this._statusBar.setScanning(this._projectName);
+    const pname = this._projectName;
+    this._statusBar.setScanning(pname);
     try {
-      const result = await this._client.detectDrift(this._projectName);
-      this._post('updateOutput', result);
+      const tool = await getTool(this._runner, 'detect_drift');
+      const result = await executeTool(this._runner, tool, { project: pname, commits: 1 }, this._outputChannel);
+      this._output(result.ok ? result.output : `Error: ${result.error ?? 'unknown error'}`, 'detect_drift');
       this._loadDriftHistory();
-      this._statusBar.setClean(this._projectName);
-    } catch {
-      this._statusBar.setClean(this._projectName ?? '');
+    } catch (e) {
+      this.logError('Drift check after commit', e);
+    } finally {
+      this._statusBar.setClean(pname);
     }
   }
 
@@ -205,33 +409,23 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   // Private helpers
   // ---------------------------------------------------------------------------
 
-  private _normPath(p: string): string {
-    return path.normalize(p).toLowerCase().replace(/[\\/]+$/, '');
-  }
-
   private _detectProject(): void {
     this._projectName = null;
     this._projectPath = null;
-    const registryPath = path.join(os.homedir(), '.optima', 'registry.json');
     try {
-      const registry = JSON.parse(fs.readFileSync(registryPath, 'utf8')) as Registry;
       const folders = vscode.workspace.workspaceFolders;
       if (!folders || folders.length === 0) { return; }
       const wsPath = folders[0].uri.fsPath;
-      const wsNorm = this._normPath(wsPath);
       this._outputChannel.appendLine(`[Optima] Workspace path: ${wsPath}`);
-      this._outputChannel.appendLine(`[Optima] Normalized:      ${wsNorm}`);
-      for (const [name, proj] of Object.entries(registry.projects)) {
-        const projNorm = this._normPath(proj.path);
-        this._outputChannel.appendLine(`[Optima] Registry "${name}": ${proj.path} → ${projNorm}`);
-        if (projNorm === wsNorm) {
-          this._projectName = name;
-          this._projectPath = proj.path;
-          this._outputChannel.appendLine(`[Optima] Matched: ${name}`);
-          return;
-        }
+      // Normalized comparison (absolute, unified slashes, no trailing separator, case-folded on Windows).
+      const match = findRegisteredProject(wsPath);
+      if (match) {
+        this._projectName = match.name;
+        this._projectPath = match.path;
+        this._outputChannel.appendLine(`[Optima] Matched: ${match.name}`);
+        return;
       }
-      this._outputChannel.appendLine(`[Optima] No match found.`);
+      this._outputChannel.appendLine(`[Optima] No match found among ${Object.keys(readRegistry()).length} registered project(s).`);
     } catch (e) {
       this._outputChannel.appendLine(`[Optima] Registry error: ${e}`);
     }
@@ -249,7 +443,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
         .slice(0, 10);
       this._post('updateDrift', { events, lastChecked: new Date().toISOString() });
-    } catch {
+    } catch (e) {
+      // No drift log yet is normal; anything else (bad JSON, permissions) is reported.
+      if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') { this.logError(`Reading ${logPath}`, e); }
       this._post('updateDrift', { events: [], lastChecked: null });
     }
   }
@@ -270,14 +466,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   }
 
   private async _resolveViolation(eventId: string): Promise<void> {
-    if (!this._projectName) { return; }
-    try {
-      const result = await this._client.markDriftResolved(this._projectName, eventId);
-      this._post('updateOutput', result);
-      this._loadDriftHistory();
-    } catch (e) {
-      this._post('updateOutput', `Error resolving: ${e}`);
-    }
+    if (this._noProject()) { return; }
+    const result = await this._runTool('mark_drift_resolved', { project: this._projectName, event_id: eventId });
+    if (result) { this._loadDriftHistory(); }
   }
 
   private async _viewDrift(eventId: string): Promise<void> {
@@ -286,7 +477,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       const raw = fs.readFileSync(logPath, 'utf8');
       const log = JSON.parse(raw) as { events: DriftEvent[] };
       const event = (log.events ?? []).find(e => e.id === eventId);
-      if (!event) { this._post('updateOutput', `Event ${eventId} not found.`); return; }
+      if (!event) { this._output(`Event ${eventId} not found.`); return; }
       const lines = [
         `=== Drift Event ${event.id} ===`,
         `Commit:   ${event.commit_hash} — ${event.commit_message}`,
@@ -298,38 +489,95 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           `[${i + 1}] ${v.severity.toUpperCase()}: ${v.rule}\n    Evidence: ${v.evidence}\n    Fix: ${v.suggestion ?? 'n/a'}`
         ),
       ];
-      this._post('updateOutput', lines.join('\n'));
+      this._output(lines.join('\n'), 'Drift Event');
     } catch (e) {
-      this._post('updateOutput', `Error reading drift log: ${e}`);
+      this.logError('Reading drift log', e);
+      this._output(`Error reading drift log: ${describeError(e)}`);
     }
   }
 
+  /** Ask for a decision and reason, then call add_decision (the server writes the YAML). */
   private async _addDecision(): Promise<void> {
-    const decision = await vscode.window.showInputBox({ prompt: 'Decision summary' });
-    if (!decision) { return; }
-    const reason = await vscode.window.showInputBox({ prompt: 'Reason (optional)' }) ?? '';
-    const folders = vscode.workspace.workspaceFolders;
-    if (!folders) { return; }
-    const yamlPath = path.join(folders[0].uri.fsPath, 'trackpilot.yaml');
-    if (!fs.existsSync(yamlPath)) {
-      this._post('updateOutput', 'trackpilot.yaml not found in workspace root.');
+    if (this._noProject()) { return; }
+    const decision = await vscode.window.showInputBox({ title: 'Optima: Add Decision', prompt: 'Decision summary' });
+    if (!decision || !decision.trim()) { return; }
+    const reason = await vscode.window.showInputBox({ title: 'Optima: Add Decision', prompt: 'Reason (optional)' });
+    if (reason === undefined) { return; }
+    const result = await this._runTool('add_decision', {
+      project: this._projectName,
+      decision: decision.trim(),
+      reason: reason.trim(),
+      made_by: os.userInfo().username,
+    });
+    if (result?.ok) { await this.refresh(); }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Change Log section
+  // ---------------------------------------------------------------------------
+
+  /** The workspace project's root (for the change-log watcher in extension.ts). */
+  get projectRoot(): string | null { return this._projectPath; }
+
+  /** Send today's counts and the latest rows to the sidebar. Cheap: reads the local log file. */
+  updateChangeLog(): void {
+    try {
+      const name = this._projectName;
+      const root = this._projectPath;
+      const tracked = name ? isTracked(loadRegistry()[name]) : false;
+      const dismissed = !!this._globalState?.get<boolean>(SidebarProvider.HOOK_BANNER_KEY, false);
+      this._post('updateChangeLog', sidebarData(name, root, tracked, changeHookInstalled(root), dismissed));
+    } catch (e) {
+      this.logError('Change Log refresh', e);
+    }
+  }
+
+  openChangeLog(): void {
+    if (!this._projectName || !this._projectPath) {
+      void vscode.window.showInformationMessage('Register this workspace with Optima to see its Change Log.');
       return;
     }
-    try {
-      const today = new Date().toISOString().slice(0, 10);
-      const entry = `\n  - decision: "${decision}"\n    reason: "${reason}"\n    date: '${today}'\n    made_by: ${os.userInfo().username}`;
-      let content = fs.readFileSync(yamlPath, 'utf8');
-      if (content.includes('decisions:')) {
-        content = content.replace(/decisions:\s*(\[\])?/, `decisions:${entry}`);
-      } else {
-        content += `\narchitecture:\n  decisions:${entry}\n`;
-      }
-      fs.writeFileSync(yamlPath, content, 'utf8');
-      this._post('updateOutput', `Decision added: "${decision}"`);
-      await this.refresh();
-    } catch (e) {
-      this._post('updateOutput', `Error adding decision: ${e}`);
+    ChangeLogPanel.show(this._projectName, this._projectPath, { clear: (p) => this._clearChangeLog(p) });
+  }
+
+  private async _toggleTracking(): Promise<void> {
+    if (!this._projectName) { return; }
+    const enabled = !isTracked(loadRegistry()[this._projectName]);
+    const result = await this._runner.runTool('set_change_tracking', { project: this._projectName, enabled });
+    if (!result.ok) { void vscode.window.showErrorMessage(`Optima: ${result.error ?? 'could not change tracking'}`); }
+    this.updateChangeLog();
+  }
+
+  private async _clearChangeLog(project: string): Promise<boolean> {
+    const pick = await vscode.window.showWarningMessage(
+      `Delete the whole Change Log of ${project}? History and file snapshots are removed; this cannot be undone.`,
+      { modal: true }, 'Clear history');
+    if (pick !== 'Clear history') { return false; }
+    const result = await this._runner.runTool('clear_change_log', { project });
+    if (!result.ok) { void vscode.window.showErrorMessage(`Optima: ${result.error ?? 'could not clear the change log'}`); return false; }
+    this.updateChangeLog();
+    return true;
+  }
+
+  private async _installChangeHook(): Promise<void> {
+    const pick = await vscode.window.showInformationMessage(
+      'Install the Optima hook in your Claude Code user settings (~/.claude/settings.json)? Claude Code edits are then logged as confirmed. Existing settings are backed up and kept.',
+      { modal: true }, 'Install');
+    if (pick !== 'Install') { return; }
+    const result = await this._runner.runTool('install_change_hook', { scope: 'user' });
+    if (result.ok) {
+      void vscode.window.showInformationMessage(result.output.split('\n')[0]);
+    } else {
+      void vscode.window.showErrorMessage(`Optima: ${result.error ?? 'could not install the hook'}`);
     }
+    this.updateChangeLog();
+  }
+
+  private async _openFileAt(file: string, line: number): Promise<void> {
+    if (!fs.existsSync(file)) { void vscode.window.showInformationMessage(`${path.basename(file)} no longer exists.`); return; }
+    const doc = await vscode.workspace.openTextDocument(file);
+    const l = Math.max(0, Math.min(line - 1, doc.lineCount - 1));
+    await vscode.window.showTextDocument(doc, { selection: new vscode.Range(l, 0, l, 0), preview: false });
   }
 
   private _post(type: string, data: unknown): void {
@@ -338,12 +586,37 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /** Render markdown in the extension host (markdown-it, html disabled) and send raw + HTML. */
+  private _rendered(text: string, title: string): RenderedOutput {
+    const raw = typeof text === 'string' ? text : String(text);
+    let html = '';
+    try {
+      html = renderMarkdown(raw);
+    } catch (e) {
+      this._outputChannel.appendLine(`[Optima] markdown render failed: ${describeError(e)}`);
+    }
+    return { raw, html, title };
+  }
+
+  /** Show text in the OUTPUT panel. `title` names the "Open in panel" tab. */
+  private _output(text: string, title = 'Output'): void {
+    this._post('updateOutput', this._rendered(text, title));
+  }
+
+  /** Show a tool run result in the COMMANDS section (HTML only for successful output). */
+  private _postResult(result: RunResult): void {
+    const html = result.ok && result.output ? this._rendered(result.output, result.tool ?? 'Output').html : '';
+    this._post('cmdResult', { ...result, html });
+  }
+
   // ---------------------------------------------------------------------------
   // HTML
   // ---------------------------------------------------------------------------
 
   private _getHtmlContent(): string {
-    if (!this._client.isConfigured) {
+    const problem = this._runner.installProblem();
+    if (problem) {
+      this._outputChannel.appendLine(`[Optima] Not set up: ${problem}`);
       return this._getNotConfiguredHtml();
     }
     return this._getNormalHtml();
@@ -413,10 +686,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 </p>
 <button onclick="sendMsg('reloadWindow')">Reload Window</button>
 <script>
-try {
-  var vscode = acquireVsCodeApi();
-  function sendMsg(type) { vscode.postMessage({ type: type }); }
-} catch(e) {}
+var vscode = acquireVsCodeApi();
+function sendMsg(type) { vscode.postMessage({ type: type }); }
 </script>
 </body>
 </html>`;
@@ -466,6 +737,17 @@ try {
   }
   .section-header .right { display: flex; align-items: center; gap: 6px; }
   .muted { color: var(--vscode-descriptionForeground); font-size: 11px; }
+  .cl-row { padding: 3px 0; border-bottom: 1px solid var(--vscode-panel-border, rgba(127,127,127,0.2)); cursor: pointer; font-size: 11px; }
+  .cl-row:hover { background: var(--vscode-list-hoverBackground); }
+  .cl-row .cl-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cl-row .cl-meta { color: var(--vscode-descriptionForeground); font-size: 10px; }
+  .cl-tag { display: inline-block; margin-left: 4px; padding: 0 4px; border: 1px dashed var(--vscode-descriptionForeground);
+    border-radius: 3px; font-size: 9px; font-style: italic; color: var(--vscode-descriptionForeground); }
+  .cl-check { font-size: 9px; color: var(--vscode-descriptionForeground); }
+  .cl-banner { border: 1px solid var(--vscode-panel-border, rgba(127,127,127,0.35)); padding: 6px; margin-bottom: 6px; font-size: 11px; }
+  .cl-banner-btns { display: flex; gap: 6px; margin-top: 4px; align-items: center; }
+  .link-btn { background: none !important; color: var(--vscode-textLink-foreground) !important; padding: 0 !important; }
+  .cl-paused { color: var(--vscode-editorWarning-foreground); }
   button {
     background: var(--vscode-button-background);
     color: var(--vscode-button-foreground);
@@ -583,21 +865,21 @@ try {
   }
   .actions-grid button { padding: 5px 4px; font-size: 11px; }
   .output-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
-  .output-header .btns { display: flex; gap: 4px; }
+  .output-header .btns { display: flex; gap: 4px; align-items: center; }
+  .output-header .btns button { padding: 2px 6px; font-size: 10px; text-transform: none; font-weight: normal; letter-spacing: 0; }
   #output-content {
     background: var(--vscode-editor-background);
     color: var(--vscode-foreground);
-    font-family: var(--vscode-editor-font-family, monospace);
-    font-size: 10px;
     padding: 6px;
     border-radius: 2px;
     max-height: 220px;
-    overflow-y: auto;
-    white-space: pre-wrap;
-    word-break: break-word;
+    overflow: auto;
     border: 1px solid var(--vscode-input-border);
     animation: fadein 0.2s;
   }
+  #output-content.raw, #cmd-output.raw { font-size: 10px; }
+  #output-content.md, #cmd-output.md { font-size: 11px; }
+${MARKDOWN_CSS}
   @keyframes fadein { from{opacity:0} to{opacity:1} }
   .count-badge {
     background: var(--vscode-badge-background);
@@ -609,6 +891,47 @@ try {
   }
   .decision-item { font-size: 11px; padding: 2px 0; color: var(--vscode-foreground); }
   .decision-meta { font-size: 10px; color: var(--vscode-descriptionForeground); }
+  /* Commands section */
+  .quick-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-bottom: 8px; }
+  .quick-grid button { padding: 5px 4px; font-size: 11px; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .cmd-row { display: flex; gap: 4px; align-items: center; }
+  .cmd-row select { flex: 1; min-width: 0; }
+  select, .cmd-field input[type=text], .cmd-field input[type=number], .cmd-field textarea {
+    width: 100%;
+    background: var(--vscode-dropdown-background, var(--vscode-input-background));
+    color: var(--vscode-dropdown-foreground, var(--vscode-input-foreground));
+    border: 1px solid var(--vscode-dropdown-border, var(--vscode-input-border, transparent));
+    border-radius: 2px;
+    padding: 3px 4px;
+    font-size: 11px;
+    font-family: var(--vscode-font-family);
+  }
+  .cmd-field textarea { min-height: 48px; resize: vertical; }
+  .cmd-desc { font-size: 11px; color: var(--vscode-descriptionForeground); margin: 6px 0; line-height: 1.4; }
+  .cmd-flag { display: inline-block; font-size: 9px; padding: 0 5px; border-radius: 6px; margin-right: 4px;
+    background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
+  .cmd-flag.warn { background: var(--vscode-statusBarItem-warningBackground, #7d5c00); color: #fff; }
+  .cmd-field { margin: 5px 0; }
+  .cmd-field label { display: block; font-size: 10px; font-weight: bold; margin-bottom: 2px; }
+  .cmd-field .hint { font-size: 10px; color: var(--vscode-descriptionForeground); margin-top: 1px; }
+  .cmd-status { display: flex; align-items: center; gap: 6px; font-size: 11px; margin: 6px 0 4px; min-height: 16px; }
+  .cmd-status .ok { color: var(--vscode-testing-iconPassed, #3c9142); font-weight: bold; }
+  .cmd-status .err { color: var(--vscode-errorForeground, #c72e0f); font-weight: bold; }
+  .spinner { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+    border: 2px solid var(--vscode-descriptionForeground); border-top-color: transparent;
+    animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #cmd-output {
+    background: var(--vscode-editor-background);
+    color: var(--vscode-foreground);
+    padding: 6px;
+    border-radius: 2px;
+    max-height: 320px;
+    overflow: auto;
+    border: 1px solid var(--vscode-input-border, transparent);
+  }
+  .register-box { font-size: 11px; line-height: 1.5; }
 </style>
 </head>
 <body>
@@ -625,6 +948,36 @@ try {
   <div id="project-content"><p class="muted">Loading...</p></div>
 </div>
 
+<!-- COMMANDS (agent-free tool runner) -->
+<div class="section" id="commands-section">
+  <div class="section-header">
+    <span>COMMANDS</span>
+    <button class="icon-btn" id="cmd-refresh" title="Reload command list">&#x21BA;</button>
+  </div>
+  <div class="quick-grid">
+    <button data-quick="health_check">Health</button>
+    <button data-quick="get_session_context">Session Context</button>
+    <button data-quick="detect_drift">Detect Drift</button>
+    <button data-quick="sync_all_agents">Sync All Agents</button>
+  </div>
+  <div class="cmd-row">
+    <select id="cmd-select" title="Optima command"><option value="">Loading commands...</option></select>
+  </div>
+  <div id="cmd-desc" class="cmd-desc"></div>
+  <div id="cmd-params"></div>
+  <button id="cmd-run" class="primary-btn" disabled>Run</button>
+  <div class="cmd-status" id="cmd-status"></div>
+  <div class="output-header" id="cmd-output-header" style="display:none">
+    <span class="muted" style="font-size:10px">RESULT</span>
+    <div class="btns">
+      <span class="seg"><button data-view="rendered" title="Show formatted output">Rendered</button><button data-view="raw" title="Show raw markdown">Raw</button></span>
+      <button data-copy="cmd" title="Copy raw markdown">Copy</button>
+      <button data-open="cmd" title="Open in panel">&#x2197;</button>
+    </div>
+  </div>
+  <div id="cmd-output" class="raw" style="display:none"></div>
+</div>
+
 <!-- LIVE SPEC MONITOR -->
 <div class="section">
   <div class="section-header">
@@ -635,7 +988,7 @@ try {
     </div>
   </div>
   <div class="last-scan" id="last-scan">Last scan: never</div>
-  <div id="violations-content"><p class="muted">Save a file to trigger a live check.</p></div>
+  <div id="violations-content"><p class="muted">Save a source file to check it against tech_stack.prohibited (no AI).</p></div>
 </div>
 
 <!-- COMMIT DRIFT -->
@@ -646,6 +999,26 @@ try {
   </div>
   <div id="drift-last-checked" class="muted" style="font-size:10px;margin-bottom:4px"></div>
   <div id="drift-content"><p class="muted">Not checked yet.</p></div>
+</div>
+
+<!-- CHANGE LOG -->
+<div class="section" id="changelog-section">
+  <div class="section-header">
+    <span>CHANGE LOG</span>
+    <div class="right">
+      <button id="cl-toggle" title="Pause or resume change tracking for this project">Pause</button>
+      <button id="cl-open" title="Open the full Change Log">Open full log</button>
+    </div>
+  </div>
+  <div id="cl-banner" class="cl-banner" style="display:none">
+    <div>Record Claude Code edits as <strong>confirmed</strong> AI changes.</div>
+    <div class="cl-banner-btns">
+      <button id="cl-install">Install Claude Code hook (recommended)</button>
+      <button id="cl-dismiss" class="link-btn">Not now</button>
+    </div>
+  </div>
+  <div id="cl-counts" class="muted" style="margin-bottom:4px"></div>
+  <div id="cl-rows"><p class="muted">No changes recorded yet.</p></div>
 </div>
 
 <!-- SPEC EXPLORER -->
@@ -673,11 +1046,13 @@ try {
   <div class="output-header section-header">
     <span>OUTPUT</span>
     <div class="btns">
-      <button onclick="copyOutput()">Copy</button>
-      <button onclick="clearOutput()">&#x2715;</button>
+      <span class="seg"><button data-view="rendered" title="Show formatted output">Rendered</button><button data-view="raw" title="Show raw markdown">Raw</button></span>
+      <button data-copy="main" title="Copy raw markdown">Copy</button>
+      <button data-open="main" title="Open in panel">&#x2197;</button>
+      <button onclick="clearOutput()" title="Clear">&#x2715;</button>
     </div>
   </div>
-  <pre id="output-content">Ready.</pre>
+  <div id="output-content" class="raw">Ready.</div>
 </div>
 
 <script>
@@ -687,7 +1062,8 @@ try {
     spec: null,
     drift: { events: [], lastChecked: null },
     violations: [],
-    lastScanTime: null
+    lastScanTime: null,
+    registration: null
   };
 
   function sendMsg(type, extra) {
@@ -747,10 +1123,308 @@ try {
       renderViolations();
       updateLastScanDisplay();
     } else if (msg.type === 'updateOutput') {
-      setOutput(msg.data || '');
+      setOutput(msg.data || {});
       resetActionButtons();
+    } else if (msg.type === 'registration') {
+      state.registration = msg.data;
+      if (!state.spec) { renderProject(); }
+    } else if (msg.type === 'updateChangeLog') {
+      renderChangeLog(msg.data || {});
+    } else if (msg.type === 'cmdTools') {
+      cmdRenderTools(msg.data || {});
+    } else if (msg.type === 'cmdRunning') {
+      cmdSetRunning(true, msg.data && msg.data.tool);
+    } else if (msg.type === 'cmdResult') {
+      cmdShowResult(msg.data || {});
     }
   });
+
+  // ---------------- Commands section ----------------
+  var cmd = { tools: [], prefills: {}, running: false };
+  var LONG_TEXT_PARAMS = ['content', 'reason', 'note', 'decision'];
+
+  function cmdFind(name) {
+    for (var i = 0; i < cmd.tools.length; i++) { if (cmd.tools[i].name === name) { return cmd.tools[i]; } }
+    return null;
+  }
+
+  function cmdClear(el) { while (el && el.firstChild) { el.removeChild(el.firstChild); } }
+
+  function cmdRenderTools(data) {
+    cmd.tools = data.tools || [];
+    cmd.prefills = data.prefills || {};
+    var sel = document.getElementById('cmd-select');
+    var prev = sel.value;
+    cmdClear(sel);
+    var ph = document.createElement('option');
+    ph.value = '';
+    ph.textContent = data.error ? 'Could not load commands' : 'Choose a command (' + cmd.tools.length + ')';
+    sel.appendChild(ph);
+    var groups = {};
+    var order = [];
+    cmd.tools.forEach(function(t) {
+      if (!groups[t.category]) { groups[t.category] = []; order.push(t.category); }
+      groups[t.category].push(t);
+    });
+    order.forEach(function(cat) {
+      var g = document.createElement('optgroup');
+      g.label = cat;
+      groups[cat].forEach(function(t) {
+        var o = document.createElement('option');
+        o.value = t.name;
+        o.textContent = t.name + (t.writes ? '  (modifies files)' : '');
+        g.appendChild(o);
+      });
+      sel.appendChild(g);
+    });
+    if (prev && cmdFind(prev)) { sel.value = prev; }
+    var quick = document.querySelectorAll('[data-quick]');
+    for (var i = 0; i < quick.length; i++) {
+      quick[i].disabled = cmd.running || !cmdFind(quick[i].getAttribute('data-quick'));
+    }
+    cmdRenderParams();
+    if (data.error) { cmdShowResult({ ok: false, tool: null, output: '', error: data.error, duration_ms: 0 }); }
+  }
+
+  function cmdRenderParams() {
+    var sel = document.getElementById('cmd-select');
+    var t = cmdFind(sel.value);
+    var desc = document.getElementById('cmd-desc');
+    var box = document.getElementById('cmd-params');
+    var run = document.getElementById('cmd-run');
+    cmdClear(desc);
+    cmdClear(box);
+    run.disabled = !t || cmd.running;
+    if (!t) { return; }
+    if (t.writes) { var f1 = document.createElement('span'); f1.className = 'cmd-flag warn'; f1.textContent = 'modifies files'; desc.appendChild(f1); }
+    if (t.needs_groq) { var f2 = document.createElement('span'); f2.className = 'cmd-flag'; f2.textContent = 'AI (Groq)'; desc.appendChild(f2); }
+    if (t.long_running) { var f3 = document.createElement('span'); f3.className = 'cmd-flag'; f3.textContent = 'may be slow'; desc.appendChild(f3); }
+    desc.appendChild(document.createTextNode(t.summary || t.description || ''));
+    var pre = cmd.prefills[t.name] || {};
+    t.params.forEach(function(p) {
+      var wrap = document.createElement('div');
+      wrap.className = 'cmd-field';
+      var id = 'cmdp-' + p.name;
+      var label = document.createElement('label');
+      label.htmlFor = id;
+      label.textContent = p.name + (p.required ? ' *' : '');
+      wrap.appendChild(label);
+      var input;
+      var hasDefault = !p.required && p.default !== null && p.default !== undefined && p.default !== '';
+      if (p.enum && p.enum.length) {
+        input = document.createElement('select');
+        if (!p.required) {
+          var d = document.createElement('option');
+          d.value = '';
+          d.textContent = hasDefault ? '(default: ' + p.default + ')' : '(default)';
+          input.appendChild(d);
+        }
+        p.enum.forEach(function(v) {
+          var o = document.createElement('option');
+          o.value = v;
+          o.textContent = v;
+          input.appendChild(o);
+        });
+        if (pre[p.name] && p.enum.indexOf(pre[p.name]) >= 0) { input.value = pre[p.name]; }
+      } else if (p.type === 'boolean') {
+        input = document.createElement('input');
+        input.type = 'checkbox';
+        input.checked = !!p.default;
+      } else if (LONG_TEXT_PARAMS.indexOf(p.name) >= 0) {
+        input = document.createElement('textarea');
+        input.value = pre[p.name] || '';
+      } else {
+        input = document.createElement('input');
+        input.type = (p.type === 'integer' || p.type === 'number') ? 'number' : 'text';
+        input.value = pre[p.name] || '';
+      }
+      if (hasDefault && input.tagName !== 'SELECT') { input.placeholder = 'default: ' + p.default; }
+      input.id = id;
+      input.title = p.description || p.name;
+      wrap.appendChild(input);
+      if (p.description) {
+        var hint = document.createElement('div');
+        hint.className = 'hint';
+        hint.textContent = p.description;
+        wrap.appendChild(hint);
+      }
+      box.appendChild(wrap);
+    });
+  }
+
+  function cmdCollectArgs(t) {
+    var args = {};
+    var problems = [];
+    t.params.forEach(function(p) {
+      var el = document.getElementById('cmdp-' + p.name);
+      if (!el) { return; }
+      if (p.type === 'boolean') { args[p.name] = !!el.checked; return; }
+      var v = String(el.value || '').trim();
+      if (v === '') {
+        if (p.required) { problems.push(p.name + ' is required'); }
+        return;
+      }
+      if (p.type === 'integer' || p.type === 'number') {
+        var n = Number(v);
+        if (isNaN(n) || (p.type === 'integer' && Math.floor(n) !== n)) { problems.push(p.name + ' must be a number'); return; }
+        args[p.name] = n;
+      } else {
+        args[p.name] = v;
+      }
+    });
+    return { args: args, problems: problems };
+  }
+
+  function cmdSetRunning(on, toolName) {
+    cmd.running = on;
+    var run = document.getElementById('cmd-run');
+    var sel = document.getElementById('cmd-select');
+    var quick = document.querySelectorAll('[data-quick]');
+    for (var i = 0; i < quick.length; i++) { quick[i].disabled = on || !cmdFind(quick[i].getAttribute('data-quick')); }
+    sel.disabled = on;
+    run.disabled = on || !cmdFind(sel.value);
+    run.textContent = on ? 'Running...' : 'Run';
+    if (on) {
+      var st = document.getElementById('cmd-status');
+      cmdClear(st);
+      var sp = document.createElement('span');
+      sp.className = 'spinner';
+      st.appendChild(sp);
+      st.appendChild(document.createTextNode('Running ' + (toolName || '') + '...'));
+    }
+  }
+
+  function cmdShowResult(r) {
+    cmdSetRunning(false);
+    var st = document.getElementById('cmd-status');
+    cmdClear(st);
+    if (r.cancelled) { st.appendChild(document.createTextNode('Cancelled.')); return; }
+    var mark = document.createElement('span');
+    mark.className = r.ok ? 'ok' : 'err';
+    mark.textContent = r.ok ? '✓' : '✗';
+    st.appendChild(mark);
+    var info = ' ' + (r.tool || 'Optima') + (r.duration_ms ? ' · ' + (r.duration_ms >= 1000 ? (r.duration_ms / 1000).toFixed(1) + 's' : r.duration_ms + ' ms') : '');
+    st.appendChild(document.createTextNode(info));
+    var out = document.getElementById('cmd-output');
+    outputs.cmd = r.ok
+      ? { raw: r.output || '(no output)', html: r.html || '', title: r.tool || 'Output' }
+      : { raw: r.error || 'Unknown error', html: '', title: r.tool || 'Output' };
+    paintOutput('cmd');
+    out.style.display = 'block';
+    document.getElementById('cmd-output-header').style.display = 'flex';
+    out.scrollTop = 0;
+  }
+
+  function cmdRunSelected() {
+    if (cmd.running) { return; }
+    var t = cmdFind(document.getElementById('cmd-select').value);
+    if (!t) { return; }
+    var c = cmdCollectArgs(t);
+    if (c.problems.length) {
+      cmdShowResult({ ok: false, tool: t.name, output: '', error: c.problems.join('; '), duration_ms: 0 });
+      return;
+    }
+    cmdSetRunning(true, t.name);
+    sendMsg('cmdRun', { tool: t.name, args: c.args });
+  }
+
+  function cmdRunQuick(name) {
+    if (cmd.running || !cmdFind(name)) { return; }
+    cmdSetRunning(true, name);
+    sendMsg('cmdQuick', { tool: name });
+  }
+
+  document.getElementById('cmd-select').addEventListener('change', cmdRenderParams);
+  document.getElementById('cmd-run').addEventListener('click', cmdRunSelected);
+  document.getElementById('cmd-refresh').addEventListener('click', function() {
+    var sel = document.getElementById('cmd-select');
+    cmdClear(sel);
+    var o = document.createElement('option');
+    o.value = '';
+    o.textContent = 'Loading commands...';
+    sel.appendChild(o);
+    sendMsg('cmdLoadTools', { force: true });
+  });
+  // ---------------- Rendered output (shared by RESULT and OUTPUT) ----------------
+  // html is rendered by markdown-it in the extension host with raw HTML disabled.
+  // Copy always sends the raw markdown; the view mode is remembered in webview state.
+  var savedState = vscode.getState() || {};
+  var viewMode = savedState.viewMode === 'raw' ? 'raw' : 'rendered';
+  var OUT_IDS = { main: 'output-content', cmd: 'cmd-output' };
+  var outputs = {
+    main: { raw: 'Ready.', html: '', title: 'Output' },
+    cmd: { raw: '', html: '', title: 'Output' }
+  };
+
+  function paintOutput(key) {
+    var el = document.getElementById(OUT_IDS[key]);
+    var o = outputs[key];
+    if (!el || !o) { return; }
+    if (viewMode === 'rendered' && o.html) {
+      el.className = 'md';
+      el.innerHTML = o.html;
+    } else {
+      el.className = 'raw';
+      el.textContent = o.raw;
+    }
+  }
+
+  function paintToggles() {
+    var btns = document.querySelectorAll('[data-view]');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle('active', btns[i].getAttribute('data-view') === viewMode);
+    }
+  }
+
+  function setViewMode(mode) {
+    viewMode = mode === 'raw' ? 'raw' : 'rendered';
+    var st = vscode.getState() || {};
+    st.viewMode = viewMode;
+    vscode.setState(st);
+    paintToggles();
+    paintOutput('main');
+    paintOutput('cmd');
+  }
+
+  (function() {
+    var views = document.querySelectorAll('[data-view]');
+    for (var i = 0; i < views.length; i++) {
+      views[i].addEventListener('click', function(ev) { setViewMode(ev.currentTarget.getAttribute('data-view')); });
+    }
+    var copies = document.querySelectorAll('[data-copy]');
+    for (var j = 0; j < copies.length; j++) {
+      copies[j].addEventListener('click', function(ev) {
+        var o = outputs[ev.currentTarget.getAttribute('data-copy')];
+        if (o && o.raw) { sendMsg('copyText', { text: o.raw }); }
+      });
+    }
+    var opens = document.querySelectorAll('[data-open]');
+    for (var k = 0; k < opens.length; k++) {
+      opens[k].addEventListener('click', function(ev) {
+        var o = outputs[ev.currentTarget.getAttribute('data-open')];
+        if (o && o.raw) { sendMsg('openPanel', { text: o.raw, title: o.title }); }
+      });
+    }
+    paintToggles();
+  })();
+
+  // Links in rendered output: never navigate the webview; ask the extension to open http(s) only.
+  document.addEventListener('click', function(ev) {
+    var a = ev.target && ev.target.closest ? ev.target.closest('a') : null;
+    if (!a) { return; }
+    ev.preventDefault();
+    var href = a.getAttribute('href') || '';
+    if (/^https?:/i.test(href)) { sendMsg('openLink', { href: href }); }
+  });
+  (function() {
+    var quick = document.querySelectorAll('[data-quick]');
+    for (var i = 0; i < quick.length; i++) {
+      (function(btn) {
+        btn.disabled = true;
+        btn.addEventListener('click', function() { cmdRunQuick(btn.getAttribute('data-quick')); });
+      })(quick[i]);
+    }
+  })();
 
   function resetActionButtons() {
     var defs = [
@@ -769,7 +1443,23 @@ try {
     var el = document.getElementById('project-content');
     if (!el) { return; }
     if (!state.spec) {
-      el.innerHTML = '<p class="muted">No Optima project detected for this workspace.<br><span class="muted">Register with: optima: register project &lt;path&gt;</span></p>';
+      var reg = state.registration;
+      if (reg && !reg.hasWorkspace) {
+        el.innerHTML = '<p class="muted">Open a folder in VS Code to use Optima with a project.</p>';
+        return;
+      }
+      if (reg && reg.registered) {
+        el.innerHTML = '<p class="muted">Loading project ' + esc(reg.name) + '...</p>';
+        return;
+      }
+      el.innerHTML =
+        '<div class="register-box">' +
+          '<p class="muted">This workspace' + (reg && reg.folderName ? ' (<b>' + esc(reg.folderName) + '</b>)' : '') +
+          ' is not registered with Optima yet.</p>' +
+          '<button class="primary-btn" id="btn-register-ws">Register this workspace</button>' +
+        '</div>';
+      var rb = document.getElementById('btn-register-ws');
+      if (rb) { rb.addEventListener('click', function() { sendMsg('registerWorkspace'); }); }
       return;
     }
     var d = state.spec;
@@ -817,7 +1507,7 @@ try {
     var viols = state.violations || [];
     if (viols.length === 0) {
       if (dot) { dot.className = 'pulse-dot'; }
-      el.innerHTML = '<p class="clean-msg">&#x2713; Clean &#x2014; all files compliant</p>';
+      el.innerHTML = '<p class="clean-msg">&#x2713; Last saved file follows tech_stack.prohibited</p>';
       return;
     }
     var hasCrit = viols.some(function(v) { return v.severity === 'critical'; });
@@ -866,6 +1556,50 @@ try {
     });
     el.innerHTML = html;
   }
+
+  // ---------------- Change Log section ----------------
+  function renderChangeLog(d) {
+    var tog = document.getElementById('cl-toggle');
+    var counts = document.getElementById('cl-counts');
+    var rowsEl = document.getElementById('cl-rows');
+    var banner = document.getElementById('cl-banner');
+    if (!rowsEl) { return; }
+    if (!d.project) {
+      tog.style.display = 'none';
+      counts.textContent = '';
+      banner.style.display = 'none';
+      rowsEl.innerHTML = '<p class="muted">Register this workspace to record who changes what.</p>';
+      return;
+    }
+    tog.style.display = '';
+    tog.textContent = d.tracked ? 'Pause' : 'Resume';
+    banner.style.display = d.showHookBanner ? '' : 'none';
+    var t = d.today || { user: 0, ai: 0, likely: 0 };
+    counts.innerHTML = (d.tracked ? '' : '<span class="cl-paused">&#x23F8; Paused. </span>') +
+      'Today: User ' + t.user + ' &#xB7; AI Agent ' + t.ai + (t.likely ? ' (' + t.likely + ' likely)' : '');
+    var rows = d.rows || [];
+    if (!rows.length) { rowsEl.innerHTML = '<p class="muted">No changes recorded yet.</p>'; return; }
+    var html = '';
+    rows.forEach(function(r, i) {
+      var who = r.likely ? 'AI Agent<span class="cl-tag" title="Inferred">likely</span>'
+        : (r.editor === 'User' ? 'User' : esc(r.editor) + ' <span class="cl-check" title="Confirmed">&#x2713;</span>');
+      html += '<div class="cl-row" data-cl="' + i + '" title="' + (r.deleted ? 'File deleted' : 'Open at line ' + r.line) + '">' +
+        '<div class="cl-file">' + esc(r.file) + '</div>' +
+        '<div class="cl-meta">' + who + ' &#xB7; ' + esc(r.time) + ' &#xB7; ' + esc(r.lines) + ' &#xB7; ' + esc(r.pm) + '</div></div>';
+    });
+    rowsEl.innerHTML = html;
+    var items = rowsEl.querySelectorAll('[data-cl]');
+    for (var k = 0; k < items.length; k++) {
+      items[k].addEventListener('click', function(ev) {
+        var r = rows[+ev.currentTarget.getAttribute('data-cl')];
+        if (r && !r.deleted) { sendMsg('clOpenFile', { text: r.file, title: String(r.line) }); }
+      });
+    }
+  }
+  document.getElementById('cl-toggle').addEventListener('click', function() { sendMsg('clToggle'); });
+  document.getElementById('cl-open').addEventListener('click', function() { sendMsg('clOpenFull'); });
+  document.getElementById('cl-install').addEventListener('click', function() { sendMsg('clInstallHook'); });
+  document.getElementById('cl-dismiss').addEventListener('click', function() { sendMsg('clDismissBanner'); });
 
   function viewDrift(id) { sendMsg('viewDrift', { eventId: id }); }
   function resolveDrift(id) { sendMsg('resolveViolation', { eventId: id }); }
@@ -983,24 +1717,22 @@ try {
     el.textContent = sec < 60 ? 'Last scan: ' + sec + 's ago' : 'Last scan: ' + Math.floor(sec/60) + 'm ago';
   }
 
-  function setOutput(text) {
+  function setOutput(data) {
     var el = document.getElementById('output-content');
     if (!el) { return; }
-    el.textContent = text;
+    outputs.main = typeof data === 'string'
+      ? { raw: data, html: '', title: 'Output' }
+      : { raw: data.raw || '', html: data.html || '', title: data.title || 'Output' };
+    paintOutput('main');
     el.style.animation = 'none';
     void el.offsetWidth;
     el.style.animation = 'fadein 0.2s';
-    el.scrollTop = el.scrollHeight;
-  }
-
-  function copyOutput() {
-    var el = document.getElementById('output-content');
-    if (el && el.textContent) { navigator.clipboard.writeText(el.textContent).catch(function(){}); }
+    el.scrollTop = 0;
   }
 
   function clearOutput() {
-    var el = document.getElementById('output-content');
-    if (el) { el.textContent = ''; }
+    outputs.main = { raw: '', html: '', title: 'Output' };
+    paintOutput('main');
   }
 
   function esc(s) {
@@ -1013,7 +1745,11 @@ try {
   console.log('[Optima webview] webviewReady sent');
 } catch(e) {
   console.error('[Optima webview] Script error:', e);
+  if (typeof vscode !== 'undefined') { vscode.postMessage({ type: 'webviewError', text: String(e && e.stack || e) }); }
 }
+window.addEventListener('error', function(ev) {
+  if (typeof vscode !== 'undefined') { vscode.postMessage({ type: 'webviewError', text: String(ev.message) + ' (' + ev.filename + ':' + ev.lineno + ')' }); }
+});
 </script>
 </body>
 </html>`;

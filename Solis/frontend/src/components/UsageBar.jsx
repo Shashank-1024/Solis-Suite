@@ -31,7 +31,7 @@ export default function UsageBar() {
     try {
       const testRes = await api.post('/api/test-groq-key', { api_key: apiKey })
       if (!testRes.data.valid) {
-        setError('That key did not work. Double-check it and try again.')
+        setError(testRes.data.error || 'That key did not work. Double-check it and try again.')
         return
       }
       await api.patch('/api/profile', { groq_api_key: apiKey })

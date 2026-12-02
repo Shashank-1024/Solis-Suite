@@ -31,9 +31,12 @@ from spec_loader import (
     cache_invalidate,
     cache_status,
     discover_spec_files,
+    is_spec_markdown_name,
+    EXPORT_MARKER,
     format_spec_as_text,
     load_spec,
 )
+from formatting import md_table
 
 try:
     import drift_engine as _drift_engine
@@ -72,8 +75,42 @@ logging.basicConfig(
 )
 log = logging.getLogger("optima.server")
 
-SERVER_VERSION = "0.10.0"
+from version import VERSION as SERVER_VERSION  # noqa: E402
 SERVER_START_TIME = datetime.now()
+
+# Set to True by cli.py, which imports this module for a single call per process. There is no
+# long-running server then, so health_check reports the mode instead of a meaningless uptime.
+CLI_MODE = False
+
+import changelog as _changelog  # noqa: E402  (stdlib only)
+
+
+def _cl_editor() -> str:
+    """Change Log editor for Optima's own writes: the MCP server acts for an agent, cli.py for a person."""
+    return _changelog.EDITOR_USER if CLI_MODE else _changelog.EDITOR_MCP
+
+
+def _cl_write(path: Path, content, tool: str) -> None:
+    """
+    Write a file into a project exactly as path.write_text(content, encoding="utf-8") (or
+    write_bytes for bytes) would, then record it in the Change Log as a confirmed change.
+    Recording never fails the tool; problems go to the log file.
+    """
+    path = Path(path)
+    existed = path.exists()
+    if existed:
+        try:
+            _changelog.ensure_snapshot(path)
+        except Exception as e:
+            log.warning("change log: snapshot of %s failed: %s", path, e)
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    try:
+        _changelog.record_path(path, _cl_editor(), True, detail=tool, is_new=not existed)
+    except Exception as e:
+        log.warning("change log: could not record %s: %s", path, e)
 
 # Registry and backup locations under ~/.optima/
 REGISTRY_FILE = Path.home() / ".optima" / "registry.json"
@@ -118,7 +155,9 @@ def _migrate_optima_data() -> None:
 
 _migrate_optima_data()
 
-mcp = FastMCP("optima")
+# version= sets serverInfo.version in the MCP initialize result (FastMCP defaults it to its
+# own library version).
+mcp = FastMCP("optima", version=SERVER_VERSION)
 
 COMMON_SCAN_PATHS = [
     Path.home() / "Desktop",
@@ -296,7 +335,7 @@ def _auto_sync_agents(project_path: Path) -> None:
     ]:
         try:
             content = gen_fn(spec, path_str)
-            (project_path / fname).write_text(content, encoding="utf-8")
+            _write_agent_file(project_path / fname, content, project_path.name, "auto_sync_agents")
         except Exception as e:
             errors.append(f"{fname}: {e}")
     if errors:
@@ -334,6 +373,46 @@ def _backup_yaml(yaml_path: Path, project_name: str) -> Path:
     backup_path = BACKUP_DIR / f"{safe_name}_{timestamp}.yaml"
     backup_path.write_bytes(yaml_path.read_bytes())
     return backup_path
+
+
+def _agent_file_key(text: str) -> str:
+    """Content of an agent file for change detection: line endings normalised and the
+    .cursorrules "# Last synced:" timestamp dropped, so re-syncing an unchanged spec is
+    not a change."""
+    return "\n".join(
+        line for line in text.replace("\r\n", "\n").split("\n")
+        if not line.startswith("# Last synced:")
+    ).rstrip("\n")
+
+
+def _write_agent_file(file_path: Path, content: str, project_name: str, tool: str) -> str:
+    """
+    Write a generated agent config file (CLAUDE.md, AGENTS.md, .cursorrules, .antigravity).
+    If the file exists and the new content differs, copy the old file to
+    ~/.optima/backups/<project>_<file>_<timestamp><ext> first. Returns a note for the tool's
+    report: "backed up → <path>", "unchanged", or "" for a new file. If the backup fails the
+    error propagates and the existing file is left as it was.
+    """
+    note = ""
+    if file_path.exists():
+        old = file_path.read_bytes()
+        if _agent_file_key(old.decode("utf-8", errors="replace")) == _agent_file_key(content):
+            note = "unchanged"
+        else:
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+            safe_name = re.sub(r"[^\w\-]", "_", project_name)
+            label = re.sub(r"[^\w\-]", "_", file_path.stem.lstrip(".") or file_path.name.lstrip("."))
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup = BACKUP_DIR / f"{safe_name}_{label}_{ts}{file_path.suffix}"
+            n = 1
+            while backup.exists():
+                n += 1
+                backup = BACKUP_DIR / f"{safe_name}_{label}_{ts}_{n}{file_path.suffix}"
+            backup.write_bytes(old)
+            note = f"backed up → {backup}"
+            log.info("%s: backed up %s to %s", tool, file_path, backup)
+    _cl_write(file_path, content, tool)
+    return note
 
 
 # ---------------------------------------------------------------------------
@@ -424,6 +503,16 @@ def _load_raw_yaml(path: Path) -> dict:
             except Exception as e:
                 log.warning("_load_raw_yaml(%s): %s", yaml_path, e)
     return {}
+
+
+def _is_scope_source(rel: str) -> bool:
+    """
+    May this spec source supply scope when trackpilot.yaml has none? Only clearly spec-like
+    markdown: README, or a name containing spec / requirements / scope / prd as a word start
+    (api_spec.md, docs/PRD.md, product-requirements.md). Arbitrary docs (diagnostic notes,
+    changelogs) and requirements.txt (pip dependencies) are never used.
+    """
+    return is_spec_markdown_name(Path(rel).name)
 
 
 # ---------------------------------------------------------------------------
@@ -563,7 +652,9 @@ def list_projects() -> str:
                         continue
                     seen.add(rp)
 
-                    spec_files = discover_spec_files(candidate)
+                    # Project discovery, not spec reading: a folder with only a CLAUDE.md /
+                    # AGENTS.md is still a project worth listing.
+                    spec_files = discover_spec_files(candidate, include_generated=True)
                     if spec_files:
                         file_names = [f.name for f, _, _ in spec_files]
                         confidences = {conf for _, _, conf in spec_files}
@@ -611,16 +702,20 @@ def list_projects() -> str:
             return msg
 
         lines = [f"Found {len(results)} project(s) with spec files:\n"]
-        for r in results:
-            reg_str = (
-                f" [registered as '{r['reg_name']}']" if r["registered"]
-                else " [not registered]"
-            )
-            lines.append(f"Project:    {r['name']}{reg_str}")
-            lines.append(f"  Path:       {r['path']}")
-            lines.append(f"  Spec files: {', '.join(r['files'])}")
-            lines.append(f"  Confidence: {r['confidence']}")
-            lines.append("")
+        lines.append(md_table(
+            ["Project", "Registered", "Path", "Spec files", "Confidence"],
+            [
+                [
+                    r["name"],
+                    f"registered as '{r['reg_name']}'" if r["registered"] else "not registered",
+                    r["path"],
+                    ", ".join(r["files"]),
+                    r["confidence"],
+                ]
+                for r in results
+            ],
+        ))
+        lines.append("")
 
         if time_limited:
             lines.append(
@@ -655,8 +750,8 @@ def validate_spec(project_path: str = "") -> str:
                 "No spec files found. Nothing to validate.\n\n"
                 "Get started by creating any of:\n"
                 "  - trackpilot.yaml\n"
-                "  - CLAUDE.md\n"
-                "  - README.md (with ## Goals, ## Tech Stack etc. headings)"
+                "  - README.md (with ## Goals, ## Tech Stack etc. headings)\n"
+                "  - a spec markdown file such as spec.md or docs/requirements.md"
             )
 
         sections = spec.get("sections", {})
@@ -672,11 +767,11 @@ def validate_spec(project_path: str = "") -> str:
             else:
                 missing.append(area)
 
-        lines.append("Coverage:")
-        for area in covered:
-            lines.append(f"  [OK]      {area}")
-        for area in missing:
-            lines.append(f"  [MISSING] {area}")
+        lines.append("Coverage:\n")
+        lines.append(md_table(
+            ["Status", "Area"],
+            [["[OK]", area] for area in covered] + [["[MISSING]", area] for area in missing],
+        ))
 
         score = len(covered)
         total = len(KEY_AREAS)
@@ -685,7 +780,7 @@ def validate_spec(project_path: str = "") -> str:
 
         if missing:
             lines.append(f"\nMissing areas: {', '.join(missing)}")
-            lines.append("Tip: Add ## headings in CLAUDE.md / README.md, or populate trackpilot.yaml.")
+            lines.append("Tip: Add ## headings in README.md or a spec .md file, or populate trackpilot.yaml.")
         else:
             lines.append("\nAll key areas are documented.")
 
@@ -718,17 +813,17 @@ def find_spec_sources(project_path: str = "") -> str:
                 f"No spec-related files found in: {path}\n\n"
                 "Optima looks for:\n"
                 "  [high]   trackpilot.yaml / trackpilot.yml\n"
-                "  [high]   CLAUDE.md, AGENTS.md\n"
-                "  [high]   requirements.md, REQUIREMENTS.md, spec.md, SPEC.md\n"
+                "  [high]   requirements.md, spec.md\n"
                 "  [medium] README.md\n"
-                "  [medium] docs/*.md\n"
-                "  [medium] Any .md/.txt with 'spec', 'requirements', 'constraints', 'brief', or 'scope' in name\n"
-                "  [low]    package.json, pyproject.toml"
+                "  [medium] Any .md in the project root or docs/ with 'spec', 'requirements', 'scope', or 'prd' in its name\n"
+                "  [low]    package.json, pyproject.toml, setup.py\n"
+                "CLAUDE.md, AGENTS.md, .cursorrules and .antigravity are generated by Optima and are not read as sources."
             )
 
         lines = [f"=== Spec Sources: {path} ===\n"]
         lines.append(f"Found {len(files)} source(s):\n")
 
+        rows = []
         for file_path, fmt, confidence in files:
             try:
                 size = file_path.stat().st_size
@@ -739,11 +834,9 @@ def find_spec_sources(project_path: str = "") -> str:
                 rel = str(file_path.relative_to(path))
             except ValueError:
                 rel = str(file_path)
-            lines.append(f"  File:       {rel}")
-            lines.append(f"  Format:     {fmt}")
-            lines.append(f"  Confidence: {confidence}")
-            lines.append(f"  Size:       {size_str}")
-            lines.append("")
+            rows.append([rel, fmt, confidence, size_str])
+        lines.append(md_table(["File", "Format", "Confidence", "Size"], rows, ["", "", "", "right"]))
+        lines.append("")
 
         return "\n".join(lines)
     except ValueError as e:
@@ -826,17 +919,21 @@ def list_registered_projects() -> str:
             )
 
         lines = [f"Registered projects ({len(projects)}):\n"]
+        rows = []
         for name, info in projects.items():
             p = Path(info.get("path", ""))
             exists = p.exists()
             last_loaded = info.get("last_loaded")
-            lines.append(f"  Name:         {name}")
-            lines.append(f"  Path:         {info.get('path', 'unknown')}")
-            lines.append(f"  Exists:       {'yes' if exists else 'NO — path missing on disk'}")
-            lines.append(f"  Spec format:  {info.get('spec_format', 'unknown')}")
-            lines.append(f"  Registered:   {info.get('registered_at', 'unknown')}")
-            lines.append(f"  Last loaded:  {last_loaded if last_loaded else 'never'}")
-            lines.append("")
+            rows.append([
+                name,
+                info.get("path", "unknown"),
+                "yes" if exists else "NO — path missing on disk",
+                info.get("spec_format", "unknown"),
+                info.get("registered_at", "unknown"),
+                last_loaded if last_loaded else "never",
+            ])
+        lines.append(md_table(["Name", "Path", "Exists", "Spec format", "Registered", "Last loaded"], rows))
+        lines.append("")
         lines.append("Tip: Use any registered name directly — e.g., get_spec('OutreachOS')")
         return "\n".join(lines)
     except Exception as e:
@@ -893,10 +990,7 @@ def update_section(
         _set_yaml_value(data, section, content, mode)
 
         try:
-            yaml_path.write_text(
-                yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False),
-                encoding="utf-8",
-            )
+            _cl_write(yaml_path, yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False), "update_section")
         except Exception as e:
             return f"Failed to write {yaml_path.name}: {e}"
 
@@ -969,10 +1063,7 @@ def add_decision(
         arch["decisions"] = decisions
 
         try:
-            yaml_path.write_text(
-                yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False),
-                encoding="utf-8",
-            )
+            _cl_write(yaml_path, yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False), "add_decision")
         except Exception as e:
             return f"Failed to write {yaml_path.name}: {e}"
 
@@ -1112,12 +1203,15 @@ def health_check() -> str:
     lines = [f"=== Optima Health Check — v{SERVER_VERSION} ===\n"]
 
     try:
-        uptime = datetime.now() - SERVER_START_TIME
-        total_s = int(uptime.total_seconds())
-        h, rem = divmod(total_s, 3600)
-        m, s = divmod(rem, 60)
         lines.append(f"Version:  {SERVER_VERSION}")
-        lines.append(f"Uptime:   {h}h {m}m {s}s")
+        if CLI_MODE:
+            lines.append("Mode:     CLI (no persistent server)")
+        else:
+            uptime = datetime.now() - SERVER_START_TIME
+            total_s = int(uptime.total_seconds())
+            h, rem = divmod(total_s, 3600)
+            m, s = divmod(rem, 60)
+            lines.append(f"Uptime:   {h}h {m}m {s}s")
     except Exception as e:
         lines.append(f"Version/Uptime: error ({e})")
 
@@ -1128,6 +1222,7 @@ def health_check() -> str:
         projects = registry.get("projects", {})
         lines.append(f"Registered projects: {len(projects)}")
         lines.append("")
+        rows = []
         for name, info in projects.items():
             try:
                 p = Path(info.get("path", ""))
@@ -1138,16 +1233,22 @@ def health_check() -> str:
                     watched = _is_path_watched(p)
                 except Exception:
                     watched = False
-                lines.append(f"  [{name}]")
-                lines.append(f"    Path:        {p}")
-                lines.append(f"    Exists:      {'yes' if exists else 'NO — path missing'}")
-                lines.append(f"    Spec format: {info.get('spec_format', 'unknown')}")
-                lines.append(f"    Cache:       {c_status}")
-                lines.append(f"    Watching:    {'yes' if watched else 'no'}")
-                lines.append(f"    Last loaded: {last_loaded if last_loaded else 'never'}")
-                lines.append("")
+                rows.append([
+                    name,
+                    str(p),
+                    "yes" if exists else "NO — path missing",
+                    info.get("spec_format", "unknown"),
+                    c_status,
+                    "yes" if watched else "no",
+                    last_loaded if last_loaded else "never",
+                ])
             except Exception as e:
-                lines.append(f"  [{name}]: error reading info ({e})")
+                rows.append([name, f"error reading info ({e})", "", "", "", "", ""])
+        if rows:
+            lines.append(md_table(
+                ["Project", "Path", "Exists", "Spec format", "Cache", "Watching", "Last loaded"], rows,
+            ))
+            lines.append("")
     except Exception as e:
         lines.append(f"Registry: error ({e})")
 
@@ -1210,7 +1311,9 @@ def update_spec_from_readme(project: str) -> str:
         # Discover source files excluding any existing trackpilot yaml
         spec_files = [
             (f, fmt, conf)
-            for f, fmt, conf in discover_spec_files(path)
+            # Importing an existing CLAUDE.md / AGENTS.md into a new spec is this tool's job,
+            # so it is the one spec reader that includes Optima's generated agent files.
+            for f, fmt, conf in discover_spec_files(path, include_generated=True)
             if fmt != "trackpilot_yaml"
         ]
 
@@ -1232,7 +1335,7 @@ def update_spec_from_readme(project: str) -> str:
         all_text_lower = all_text.lower()
 
         # Load parsed spec sections
-        spec = load_spec(path)
+        spec = load_spec(path, include_generated=True)
         sections = spec.get("sections", {})
 
         def _extract_list_items(text: str) -> list[str]:
@@ -1374,7 +1477,7 @@ def update_spec_from_readme(project: str) -> str:
         )
         yaml_body = yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False)
         try:
-            yaml_path.write_text(header + yaml_body, encoding="utf-8")
+            _cl_write(yaml_path, header + yaml_body, "update_spec_from_readme")
         except OSError as e:
             return f"Error writing {yaml_path}: {e}"
 
@@ -1754,30 +1857,42 @@ def get_session_context(project: str) -> str:
         out.append("")
 
         # --- CURRENT SCOPE ---
+        # Source order: trackpilot.yaml features first. Only if the spec has no scope, fall back
+        # to clearly spec-like files (README, *spec*/*requirements*/*scope*/*prd* markdown),
+        # never arbitrary docs such as diagnostic notes. The source is always labelled.
         out.append("=== CURRENT SCOPE ===")
-        if has_yaml:
-            features = raw.get("features", {}) or {}
-            in_scope = features.get("in_scope") or []
-            out_of_scope = features.get("out_of_scope") or []
+        features = (raw.get("features", {}) or {}) if has_yaml else {}
+        in_scope = features.get("in_scope") or []
+        out_of_scope = features.get("out_of_scope") or []
+        fallback = {
+            key: [e for e in sections.get(key, []) if _is_scope_source(e["source"])]
+            for key in ("features", "out_of_scope")
+        }
+        if in_scope or out_of_scope:
+            yaml_src = next(
+                (s for s in sources if Path(s).name in ("trackpilot.yaml", "trackpilot.yml")), "trackpilot.yaml"
+            )
             if in_scope:
-                out.append("In scope:")
+                out.append(f"In scope [from {yaml_src}]:")
                 for f in in_scope[:10]:
                     out.append(f"  + {f}")
             else:
                 out.append("In scope: (not specified)")
             if out_of_scope:
-                out.append("Out of scope:")
+                out.append(f"Out of scope [from {yaml_src}]:")
                 for f in out_of_scope[:10]:
                     out.append(f"  - {f}")
             else:
                 out.append("Out of scope: (not specified)")
-        elif "features" in sections or "out_of_scope" in sections:
+        elif fallback["features"] or fallback["out_of_scope"]:
             for key in ("features", "out_of_scope"):
-                if key in sections:
+                if fallback[key]:
                     label = "In scope" if key == "features" else "Out of scope"
-                    src = sections[key][0]["source"]
-                    out.append(f"{label} [from {src}]:")
-                    out.append(sections[key][0]["content"])
+                    out.append(f"{label} [from {fallback[key][0]['source']}]:")
+                    out.append(fallback[key][0]["content"])
+        elif has_yaml:
+            out.append("In scope: (not specified)")
+            out.append("Out of scope: (not specified)")
         else:
             out.append("(not specified)")
         out.append("")
@@ -2243,12 +2358,10 @@ def create_spec_from_template(project: str, template: str) -> str:
     """
     template_key = template.lower().strip()
     if template_key not in _SPEC_TEMPLATES:
-        available = "\n".join(
-            f"  {n:<12} — {d}" for n, d in _TEMPLATE_DESCRIPTIONS.items()
-        )
+        available = md_table(["Template", "Description"], [[n, d] for n, d in _TEMPLATE_DESCRIPTIONS.items()])
         return (
             f"Template '{template}' not recognised.\n\n"
-            f"Available templates:\n{available}\n\n"
+            f"Available templates:\n\n{available}\n\n"
             "Example: create_spec_from_template('MyProject', 'fastapi')"
         )
 
@@ -2270,7 +2383,7 @@ def create_spec_from_template(project: str, template: str) -> str:
         )
 
     try:
-        yaml_path.write_text(_SPEC_TEMPLATES[template_key], encoding="utf-8")
+        _cl_write(yaml_path, _SPEC_TEMPLATES[template_key], "create_spec_from_template")
     except OSError as e:
         return f"Error writing {yaml_path}: {e}"
 
@@ -2299,6 +2412,8 @@ def _export_markdown(path: Path, proj_name: str, raw: dict, spec: dict, export_d
     has_yaml = bool(raw)
     out: list[str] = []
 
+    # First line marks the file as Optima's output so spec discovery never reads it back.
+    out.append(EXPORT_MARKER)
     out.append(f"# {proj_name} — Spec")
     out.append("")
     out.append(f"> Generated by Optima v{SERVER_VERSION} on {export_date}")
@@ -2496,7 +2611,7 @@ def _export_markdown(path: Path, proj_name: str, raw: dict, spec: dict, export_d
     content = "\n".join(out)
     out_path = path / f"{proj_name}_spec.md"
     try:
-        out_path.write_text(content, encoding="utf-8")
+        _cl_write(out_path, content, "export_spec")
     except OSError as e:
         return f"Error writing {out_path}: {e}"
 
@@ -2516,7 +2631,7 @@ def _export_claudemd(path: Path, proj_name: str, raw: dict, spec: dict, export_d
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_path = path / f"{safe_name}CLAUDE_backup{ts}.md"
         try:
-            backup_path.write_bytes(out_path.read_bytes())
+            _cl_write(backup_path, out_path.read_bytes(), "export_spec")
         except OSError as e:
             return f"Error backing up existing CLAUDE.md: {e}"
 
@@ -2703,7 +2818,7 @@ def _export_claudemd(path: Path, proj_name: str, raw: dict, spec: dict, export_d
 
     content = "\n".join(out)
     try:
-        out_path.write_text(content, encoding="utf-8")
+        _cl_write(out_path, content, "export_spec")
     except OSError as e:
         return f"Error writing CLAUDE.md: {e}"
 
@@ -3043,8 +3158,9 @@ _GROQ_KEY_MISSING = (
 def detect_drift(project: str, commits: int = 1) -> str:
     """
     Run AI drift detection on the most recent N commits of a project.
-    Uses the Groq API (llama-3.3-70b-versatile) to check whether code changes
-    comply with the project spec. Requires GROQ_API_KEY in the Optima .env file.
+    Uses the Groq API (model from GROQ_MODEL, default openai/gpt-oss-120b) to check
+    whether code changes comply with the project spec. Requires GROQ_API_KEY in the
+    Optima .env file.
     project: registered name or full path.
     commits: number of recent commits to analyse (default 1).
     """
@@ -3080,6 +3196,10 @@ def detect_drift(project: str, commits: int = 1) -> str:
         try:
             analysis = _drift_engine.analyze_drift(diff_text, spec_text, proj_name)
         except Exception as e:
+            from groq_client import GroqCallError
+            if isinstance(e, GroqCallError):
+                log.error("detect_drift: Groq call failed: %s", e)
+                return f"AI drift detection failed: {e}"
             log.error("detect_drift: analyze_drift failed: %s", e, exc_info=True)
             return f"Error during AI analysis: {e}"
 
@@ -3166,6 +3286,7 @@ def get_drift_history(project: str, limit: int = 10) -> str:
             )
 
         out: list[str] = [f"=== Drift History — {proj_name} (last {len(events)} events) ===", ""]
+        rows: list[list[str]] = []
 
         for e in events:
             ts = e.get("timestamp", "")
@@ -3204,16 +3325,20 @@ def get_drift_history(project: str, limit: int = 10) -> str:
             else:
                 resolved_str = "RESOLVED" if resolved else "UNRESOLVED"
 
-            out.append(f"{dt_str} | {short_hash} | {sev_icon} {sev_display} | {viol_str} | {resolved_str}")
-            detail = f'  "{commit_msg}"'
-            if summary:
-                detail += f" — {summary}"
-            out.append(detail)
+            to_resolve = ""
             if not resolved and sev not in ("NONE",):
                 event_id = e.get("id", "")
-                out.append(f"  (to resolve: optima: resolve drift for {proj_name} {event_id})")
-            out.append("")
+                to_resolve = f"optima: resolve drift for {proj_name} {event_id}"
+            rows.append([
+                dt_str, short_hash, f"{sev_icon} {sev_display}", viol_str, resolved_str,
+                f'"{commit_msg}"', summary, to_resolve,
+            ])
 
+        out.append(md_table(
+            ["Date", "Commit", "Severity", "Violations", "Status", "Commit message", "Summary", "To resolve"],
+            rows,
+        ))
+        out.append("")
         return "\n".join(out)
 
     except ValueError as e:
@@ -3388,7 +3513,7 @@ def sync_all_agents(project: str) -> str:
       AGENTS.md    — for OpenAI Codex / generic agents
       CLAUDE.md    — for Claude Code
       .antigravity — JSON config for Antigravity
-    Backs up an existing CLAUDE.md before overwriting it.
+    Each existing file whose content changes is backed up to ~/.optima/backups first.
     Updates the registry with a last_agent_sync timestamp.
     project: registered name or full path.
     """
@@ -3405,47 +3530,20 @@ def sync_all_agents(project: str) -> str:
 
     spec = _load_raw_yaml(path)
     path_str = str(path)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     proj_name = registry_name or path.name
     report_lines: list[str] = [f"=== Agent Sync — {proj_name} ===", ""]
 
-    try:
-        content = _agent_gen.generate_cursorrules(spec, path_str)
-        (path / ".cursorrules").write_text(content, encoding="utf-8")
-        report_lines.append("  [✓] .cursorrules")
-    except Exception as e:
-        report_lines.append(f"  [✗] .cursorrules — {e}")
-
-    try:
-        content = _agent_gen.generate_agents_md(spec, path_str)
-        (path / "AGENTS.md").write_text(content, encoding="utf-8")
-        report_lines.append("  [✓] AGENTS.md")
-    except Exception as e:
-        report_lines.append(f"  [✗] AGENTS.md — {e}")
-
-    try:
-        claude_path = path / "CLAUDE.md"
-        backup_note = ""
-        if claude_path.exists():
-            safe_name = re.sub(r"[^\w\-]", "_", proj_name)
-            backup_path = path / f"{safe_name}_CLAUDE_backup_{ts}.md"
-            try:
-                backup_path.write_bytes(claude_path.read_bytes())
-                backup_note = f" (backed up → {backup_path.name})"
-            except OSError as be:
-                backup_note = f" (backup failed: {be})"
-        content = _agent_gen.generate_claude_md(spec, path_str)
-        claude_path.write_text(content, encoding="utf-8")
-        report_lines.append(f"  [✓] CLAUDE.md{backup_note}")
-    except Exception as e:
-        report_lines.append(f"  [✗] CLAUDE.md — {e}")
-
-    try:
-        content = _agent_gen.generate_antigravity_config(spec, path_str)
-        (path / ".antigravity").write_text(content, encoding="utf-8")
-        report_lines.append("  [✓] .antigravity")
-    except Exception as e:
-        report_lines.append(f"  [✗] .antigravity — {e}")
+    for fname, gen_fn in [
+        (".cursorrules", _agent_gen.generate_cursorrules),
+        ("AGENTS.md", _agent_gen.generate_agents_md),
+        ("CLAUDE.md", _agent_gen.generate_claude_md),
+        (".antigravity", _agent_gen.generate_antigravity_config),
+    ]:
+        try:
+            note = _write_agent_file(path / fname, gen_fn(spec, path_str), proj_name, "sync_all_agents")
+            report_lines.append(f"  [✓] {fname}" + (f" ({note})" if note else ""))
+        except Exception as e:
+            report_lines.append(f"  [✗] {fname} — {e}")
 
     try:
         registry = _load_registry()
@@ -3469,6 +3567,7 @@ def sync_agent(project: str, agent: str) -> str:
     Generate (or regenerate) a single agent config file from the project spec.
     agent: one of 'cursor' (.cursorrules), 'codex' (AGENTS.md), 'claude' (CLAUDE.md),
            or 'antigravity' (.antigravity).
+    An existing file whose content changes is backed up to ~/.optima/backups first.
     project: registered name or full path.
     """
     if not AGENT_GEN_AVAILABLE or _agent_gen is None:
@@ -3502,10 +3601,15 @@ def sync_agent(project: str, agent: str) -> str:
     try:
         content = gen_fn(spec, str(path))
         out_path = path / fname
-        out_path.write_text(content, encoding="utf-8")
+        note = _write_agent_file(out_path, content, proj_name, "sync_agent")
         size_kb = out_path.stat().st_size / 1024
         log.info("sync_agent: wrote %s for %s (%.1f KB)", fname, proj_name, size_kb)
-        return f"Synced {fname} for {proj_name}.\nFile: {out_path}\nSize: {size_kb:.1f} KB"
+        result = f"Synced {fname} for {proj_name}.\nFile: {out_path}\nSize: {size_kb:.1f} KB"
+        if note.startswith("backed up"):
+            result += f"\nPrevious version {note}"
+        elif note == "unchanged":
+            result += "\nContent unchanged; no backup needed."
+        return result
     except Exception as e:
         log.error("sync_agent(%s, %s): %s", project, agent, e, exc_info=True)
         return f"Error generating {fname}: {e}"
@@ -3545,14 +3649,16 @@ def agent_status(project: str) -> str:
         "claude_md":   "CLAUDE.md",
         "antigravity": ".antigravity",
     }
+    rows = []
     for key, fname in _DISPLAY.items():
         info = status.get(key, {})
         if info.get("exists"):
             sync_icon = "✓" if info.get("in_sync") else "⚠"
             sync_label = "in sync" if info.get("in_sync") else "OUT OF SYNC (spec newer than config)"
-            lines.append(f"  [{sync_icon}] {fname:<20} {info.get('last_modified', '')} — {sync_label}")
+            rows.append([f"[{sync_icon}]", fname, info.get("last_modified", ""), sync_label])
         else:
-            lines.append(f"  [ ] {fname:<20} not generated")
+            rows.append(["[ ]", fname, "", "not generated"])
+    lines.append(md_table(["", "File", "Last modified", "Status"], rows))
     lines.append("")
     if last_sync:
         try:
@@ -3849,27 +3955,51 @@ def spec_coverage_report(project: str) -> str:
             else "Poor"
         )
 
+        def _join(*parts: tuple[str, list]) -> str:
+            return "; ".join(f"{label}: {', '.join(items)}" for label, items in parts if items)
+
+        req_detail = _join(
+            ("Missing", details.get("required_missing", [])),
+            ("Unverified", details.get("required_unverified", [])),
+        )
+        pro_detail = _join(
+            ("Found in code", details.get("prohibited_present", [])),
+            ("Unverified", details.get("prohibited_unverified", [])),
+        )
+        feat_detail = (
+            f"Missing: {', '.join(details['features_missing'][:5])}" if details.get("features_missing") else ""
+        )
         lines = [
             f"=== Spec Coverage Report: {path.name} ===\n",
             f"Overall Score: {total}/100 ({grade})\n",
-            f"  Required tech present:    {bd['required_tech']}/20",
+            md_table(
+                ["Category", "Score", "Details"],
+                [
+                    ["Required tech present", f"{bd['required_tech']}/20", req_detail],
+                    ["Prohibited tech absent", f"{bd['prohibited_absent']}/20", pro_detail],
+                    ["Spec sections complete", f"{bd['sections_complete']}/20",
+                     f"({details.get('sections_filled', 0)}/{details.get('sections_total', 8)} sections filled)"],
+                    ["In-scope features found", f"{bd['features_present']}/20", feat_detail],
+                    ["Conventions followed", f"{bd['conventions_followed']}/20",
+                     f"({details.get('conventions_followed', 0)}/{details.get('conventions_total', 0)}"
+                     " conventions verified)"],
+                ],
+                ["", "right", ""],
+            ),
         ]
-        if details.get("required_missing"):
-            lines.append(f"    Missing: {', '.join(details['required_missing'])}")
-        lines.append(f"  Prohibited tech absent:   {bd['prohibited_absent']}/20")
-        if details.get("prohibited_present"):
-            lines.append(f"    Found in code: {', '.join(details['prohibited_present'])}")
-        lines.append(f"  Spec sections complete:   {bd['sections_complete']}/20")
-        lines.append(
-            f"    ({details.get('sections_filled', 0)}/{details.get('sections_total', 8)} sections filled)"
-        )
-        lines.append(f"  In-scope features found:  {bd['features_present']}/20")
-        if details.get("features_missing"):
-            lines.append(f"    Missing: {', '.join(details['features_missing'][:5])}")
-        lines.append(f"  Conventions followed:     {bd['conventions_followed']}/20")
-        lines.append(
-            f"    ({details.get('conventions_followed', 0)}/{details.get('conventions_total', 0)} conventions verified)"
-        )
+
+        evidence = details.get("tech_evidence") or {}
+        if evidence:
+            lines.append("\nTech evidence:")
+            lines.append(md_table(
+                ["Technology", "Verdict", "Evidence"],
+                [[t, r.get("status", ""), r.get("evidence", "")] for t, r in evidence.items()],
+            ))
+            if any(r.get("status") == "unverified" for r in evidence.values()):
+                lines.append(
+                    "Unverified items are not in Optima's technology alias table (tech_aliases.py), "
+                    "so they are not counted in the score."
+                )
 
         if total < 60:
             lines.append(
@@ -3993,24 +4123,26 @@ def recommend_spec_improvements(project: str) -> str:
             )
 
         try:
-            from groq import Groq
-            client = Groq(api_key=groq_key)
+            from groq_client import GroqCallError, complete
             prompt = (
                 f"You are a software spec reviewer. Based on this Optima analysis for "
                 f"'{path.name}', provide a concise prioritised list of 3-5 concrete "
                 f"improvements the developer should make to the spec. Focus on highest-impact gaps.\n\n"
                 + combined
             )
-            resp = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=600,
+            ai_text = complete(
+                [{"role": "user", "content": prompt}],
+                api_key=groq_key,
+                max_completion_tokens=3000,
                 temperature=0.4,
+                reasoning_effort="low",
             )
-            ai_text = resp.choices[0].message.content.strip()
             return combined + "\n\n---\n=== AI Improvement Plan ===\n\n" + ai_text
         except ImportError:
             return combined + "\n\n---\nNOTE: groq package not installed. Run: pip install groq"
+        except GroqCallError as e:
+            log.error("recommend_spec_improvements groq call: %s", e)
+            return combined + f"\n\n---\nNOTE: AI synthesis failed: {e}"
         except Exception as e:
             log.error("recommend_spec_improvements groq call: %s", e)
             return combined + f"\n\n---\nNOTE: AI synthesis failed: {e}"
@@ -4019,6 +4151,170 @@ def recommend_spec_improvements(project: str) -> str:
     except Exception as e:
         log.error("recommend_spec_improvements(%s): %s", project, e, exc_info=True)
         return f"Error generating spec recommendations: {e}"
+
+
+# ---------------------------------------------------------------------------
+# MCP Tools — v0.12: Change Log
+# ---------------------------------------------------------------------------
+
+def _registered_project(project: str) -> tuple[Path, str]:
+    """(path, registry name) for a project that must be registered (name or path)."""
+    path, name = _resolve_project(project)
+    if name:
+        return path, name
+    target = _changelog.norm_path(path)
+    for reg_name, entry in _load_registry().get("projects", {}).items():
+        if isinstance(entry, dict) and _changelog.norm_path(entry.get("path", "")) == target:
+            return Path(entry["path"]), reg_name
+    raise ValueError(f"{path} is not a registered project. Register it first with register_project.")
+
+
+def _claude_settings_path(scope: str, project: str) -> Path:
+    scope = (scope or "user").strip().lower()
+    if scope == "user":
+        return Path.home() / ".claude" / "settings.json"
+    if scope == "project":
+        if not project.strip():
+            raise ValueError('scope="project" needs the project (registered name or path).')
+        path, _ = _resolve_project(project)
+        return path / ".claude" / "settings.local.json"
+    raise ValueError('scope must be "user" or "project".')
+
+
+@mcp.tool()
+def get_change_log(project: str, editor: str = "", file: str = "", since: str = "", until: str = "",
+                   limit: int = 50) -> str:
+    """
+    Show the Change Log of a project: who changed which lines of which file, newest first.
+    Editors: User, AI Agent (Claude Code) and AI Agent (via MCP) are confirmed; AI Agent (likely)
+    is inferred by the VS Code extension. Everything is stored locally under ~/.optima/changelog.
+    project: registered name or full path.
+    editor: optional filter: user, ai, confirmed, likely, claude or mcp.
+    file: optional text that the file path must contain.
+    since: optional start: YYYY-MM-DD, an ISO time, today, yesterday, or e.g. 7d / 12h.
+    until: optional end, same formats as since.
+    limit: maximum number of rows (default 50).
+    """
+    try:
+        path, name = _registered_project(project)
+        entry = _load_registry().get("projects", {}).get(name, {})
+        tracked = _changelog.is_tracked(entry)
+        rows = _changelog.query(path, editor=editor, file=file, since=since, until=until)
+        limit = max(1, int(limit or 50))
+        out = [f"=== Change Log — {name} ===",
+               f"Tracking: {'on' if tracked else 'paused'}"]
+        if not rows:
+            filtered = any(x.strip() for x in (editor, file, since, until))
+            out += ["", "No changes match these filters." if filtered else "No changes recorded yet."]
+            if not _changelog.hook_installed(Path.home() / ".claude" / "settings.json") and \
+                    not _changelog.hook_installed(path / ".claude" / "settings.local.json"):
+                out.append("Tip: run install_change_hook so Claude Code edits are recorded as confirmed.")
+            return "\n".join(out)
+        out += [_changelog.summary_line(rows), "", _changelog.format_table(rows[:limit])]
+        if len(rows) > limit:
+            out += ["", f"Showing {limit} of {len(rows)} changes. Pass a larger limit or a filter to see more."]
+        return "\n".join(out)
+    except ValueError as e:
+        return str(e)
+    except Exception as e:
+        log.error("get_change_log(%s): %s", project, e, exc_info=True)
+        return f"Error reading the change log: {e}"
+
+
+@mcp.tool()
+def set_change_tracking(project: str, enabled: bool) -> str:
+    """
+    Pause or resume Change Log tracking for a registered project (tracking is on by default).
+    Existing history is kept; use clear_change_log to delete it.
+    project: registered name or full path.
+    enabled: true to record changes, false to pause.
+    """
+    try:
+        _path, name = _registered_project(project)
+        registry = _load_registry()
+        registry["projects"][name]["change_tracking"] = bool(enabled)
+        _save_registry(registry)
+        return f"Change tracking for {name} is now {'on' if enabled else 'paused'}."
+    except ValueError as e:
+        return str(e)
+    except Exception as e:
+        log.error("set_change_tracking(%s): %s", project, e, exc_info=True)
+        return f"Error changing tracking: {e}"
+
+
+@mcp.tool()
+def clear_change_log(project: str) -> str:
+    """
+    Delete a project's Change Log history and its file snapshots (cannot be undone).
+    Tracking stays as it is.
+    project: registered name or full path.
+    """
+    try:
+        path, name = _registered_project(project)
+        _changelog.clear(path)
+        return f"Change Log cleared for {name} (history and snapshots deleted)."
+    except ValueError as e:
+        return str(e)
+    except Exception as e:
+        log.error("clear_change_log(%s): %s", project, e, exc_info=True)
+        return f"Error clearing the change log: {e}"
+
+
+@mcp.tool()
+def install_change_hook(scope: str = "user", project: str = "") -> str:
+    """
+    Install the Claude Code hook that records Claude Code edits in the Change Log as confirmed.
+    Merges into the settings file (backup first, existing hooks kept, no duplicates).
+    scope: "user" (~/.claude/settings.json, covers every project; default) or "project"
+           (<project>/.claude/settings.local.json).
+    project: registered name or path; only needed for scope "project".
+    """
+    try:
+        settings = _claude_settings_path(scope, project)
+        res = _changelog.install_hook(settings, Path(__file__).parent)
+        if not res["changed"]:
+            return f"The Optima change hook is already installed in {settings}. Nothing changed."
+        lines = [f"Installed the Optima change hook in {settings}."]
+        if res["backup"]:
+            lines.append(f"Backup of the previous file: {res['backup']}")
+        lines.append("Claude Code picks up the change automatically; restart it if edits are not recorded.")
+        return "\n".join(lines)
+    except ValueError as e:
+        return str(e)
+    except Exception as e:
+        log.error("install_change_hook(%s): %s", scope, e, exc_info=True)
+        return f"Error installing the change hook: {e}"
+
+
+@mcp.tool()
+def uninstall_change_hook(scope: str = "user", project: str = "") -> str:
+    """
+    Remove only Optima's Change Log hook from a Claude Code settings file (backup first).
+    scope: "user" (~/.claude/settings.json; default) or "project" (<project>/.claude/settings.local.json).
+    project: registered name or path; only needed for scope "project".
+    """
+    try:
+        settings = _claude_settings_path(scope, project)
+        res = _changelog.uninstall_hook(settings)
+        if not res["changed"]:
+            return f"The Optima change hook is not installed in {settings}. Nothing changed."
+        return f"Removed the Optima change hook from {settings}.\nBackup of the previous file: {res['backup']}"
+    except ValueError as e:
+        return str(e)
+    except Exception as e:
+        log.error("uninstall_change_hook(%s): %s", scope, e, exc_info=True)
+        return f"Error removing the change hook: {e}"
+
+
+def _compact_change_logs() -> None:
+    """Retention + superseded-event compaction for every registered project (MCP server start)."""
+    try:
+        for entry in _load_registry().get("projects", {}).values():
+            if isinstance(entry, dict) and entry.get("path"):
+                _changelog.compact(entry["path"])
+        _changelog.enforce_snapshot_cap()
+    except Exception as e:
+        log.warning("change log compaction failed: %s", e)
 
 
 # ---------------------------------------------------------------------------
@@ -4050,19 +4346,121 @@ def optima(command: str) -> str:
       "optima: resolve drift for OutreachOS abc1234"
       "optima: install drift hook for OutreachOS"
     """
-    cmd = command.lower().strip()
-    words = command.split()
-
     try:
         registry = _load_registry()
         known_projects = list(registry.get("projects", {}).keys())
     except Exception:
         known_projects = []
 
-    _SECTION_KEYWORDS = [
-        "goals", "tech_stack", "architecture", "features",
-        "constraints", "decisions", "conventions", "notes", "api_contracts",
-    ]
+    tool, payload = _optima_plan(command, known_projects)
+    if tool is None:
+        return payload
+    # Look the tool up at call time (cli.py replaces open_dashboard in this module).
+    return globals()[tool](**payload)
+
+
+# ---------------------------------------------------------------------------
+# optima() routing
+# ---------------------------------------------------------------------------
+
+# Rules for the optima() dispatcher: (rule, trigger phrases). The rule whose matching phrase
+# is LONGEST wins, so "spec coverage for X" beats "spec for X", "drift history" beats "drift",
+# and "sync claude" beats "claude.md". Ties go to the earlier rule. Phrases match as
+# substrings of the command after the project name, any path and any free-text argument
+# (search keyword, register arguments) are removed, so "spec for HealthApp" is not "health".
+_OPTIMA_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("from_readme",   ("generate spec", "create spec", "from readme", "auto generate", "auto-generate")),
+    ("sync_all",      ("sync all agent", "generate agent config", "generate all agent", "update all agent",
+                       "sync agents for")),
+    ("sync_agent",    ("sync cursor", "sync codex", "sync claude", "sync antigravity")),
+    ("sync_hook",     ("install sync hook", "agent sync hook", "sync hook")),
+    ("drift_hook",    ("install hook", "auto drift", "drift hook", "post commit", "post-commit")),
+    ("drift_history", ("drift history", "show drift", "past drift", "drift log")),
+    ("resolve_drift", ("resolve drift", "mark resolved", "fix drift", "dismiss")),
+    ("detect_drift",  ("detect drift", "check drift", "analyse", "analyze", "check commit", "drift")),
+    ("compare",       ("compare", "violations", "scan code", "check code")),
+    ("validate",      ("check spec", "validate", "missing", "complete")),
+    ("agent_status",  ("agent status", "check agent", "which agent", "agent files", "agent sync")),
+    ("health",        ("health", "status", "check", "version", "diagnostic")),
+    ("diff",          ("commit", "git", "history", "diff", "changes")),
+    ("search",        ("search", "which project", "lookup")),
+    ("sources",       ("sources", "find sources", "what files", "spec files")),
+    ("export",        ("export", "save as", "generate pdf", "generate markdown", "claudemd", "claude.md")),
+    ("register",      ("register",)),
+    ("registered",    ("registered", "registry", "my project")),
+    ("list_projects", ("list", "scan", "find project", "show project")),
+    ("session",       ("session", "context", "briefing", "orient", "start", "begin")),
+    ("section",       ("section", "get section", "show section")),
+    ("decision",      ("decision", "log decision", "record decision")),
+    ("update",        ("update", "add to", "append", "write")),
+    ("get_spec",      ("spec", "requirements", "get spec", "load spec", "show spec")),
+    ("dashboard",     ("dashboard", "open dashboard", "web ui", "browser")),
+    ("coverage",      ("coverage", "spec coverage", "coverage report", "spec score")),
+    ("conflicts",     ("conflict", "spec conflict", "contradictions", "inconsistencies")),
+    ("suggest",       ("suggest constraints", "suggest rules", "missing rules", "constraint suggestions")),
+    ("spec_history",  ("spec history", "spec changes", "spec commits", "spec log")),
+    ("recommend",     ("recommend", "improve spec", "spec improvements", "spec analysis",
+                       "analyse spec", "analyze spec")),
+    ("change_log",    ("change log", "changelog", "who changed", "who edited", "who modified", "edit history",
+                       "edit log", "recent edits", "ai edits", "ai changes")),
+    ("pause_tracking", ("pause tracking", "stop tracking", "disable tracking", "pause change", "turn off tracking")),
+    ("resume_tracking", ("resume tracking", "start tracking", "enable tracking", "resume change", "turn on tracking")),
+    ("clear_change_log", ("clear change log", "clear changelog", "clear history", "delete change log",
+                          "reset change log")),
+    ("uninstall_change_hook", ("uninstall change hook", "remove change hook", "uninstall claude hook",
+                               "remove claude hook")),
+    ("install_change_hook", ("install change hook", "change hook", "claude hook", "claude code hook")),
+]
+
+# Bare "drift" means detect_drift only when none of these appear.
+_DRIFT_NOT_DETECT = ("history", "log", "resolved", "resolve", "hook", "post commit", "post-commit")
+
+# Phrases followed by a free-text argument. Text after the first one is not used for routing.
+_ARGUMENT_TRIGGERS = ("search", "lookup", "which project", "register ")
+
+_SEARCH_TRIGGERS = (
+    "search for ", "search ",
+    "lookup ",
+    "which projects use ", "which projects have ",
+    "which project use ", "which project have ",
+)
+
+_OPTIMA_SECTION_KEYWORDS = [
+    "goals", "tech_stack", "architecture", "features",
+    "constraints", "decisions", "conventions", "notes", "api_contracts",
+]
+
+
+def _looks_like_path(word: str) -> bool:
+    return "\\" in word or "/" in word or (":" in word and len(word) > 2)
+
+
+def _optima_route(text: str) -> str | None:
+    """Name of the rule whose longest matching phrase is longest (earliest rule on ties)."""
+    best: tuple[int, int] | None = None  # (phrase length, -rule index)
+    best_rule: str | None = None
+    for index, (rule, phrases) in enumerate(_OPTIMA_RULES):
+        for phrase in phrases:
+            if phrase not in text:
+                continue
+            if rule == "detect_drift" and phrase == "drift" and any(w in text for w in _DRIFT_NOT_DETECT):
+                continue
+            score = (len(phrase), -index)
+            if best is None or score > best:
+                best, best_rule = score, rule
+    return best_rule
+
+
+def _optima_plan(command: str, known_projects: list[str]) -> tuple[str | None, Any]:
+    """
+    Decide what optima(command) does, without doing it.
+    Returns (tool_name, kwargs) to call a tool, or (None, text) to answer directly.
+    """
+    command = command.strip()
+    # Drop a leading "optima:" so it is not mistaken for a path or matched as text.
+    command = re.sub(r"^optima\s*:\s*", "", command, flags=re.IGNORECASE)
+    cmd = command.lower()
+    words = command.split()
 
     def _find_project() -> str | None:
         for proj in known_projects:
@@ -4071,22 +4469,27 @@ def optima(command: str) -> str:
         return None
 
     def _find_section() -> str | None:
-        for kw in _SECTION_KEYWORDS:
+        for kw in _OPTIMA_SECTION_KEYWORDS:
             if kw in cmd or kw.replace("_", " ") in cmd:
                 return kw
         return None
 
     def _find_path() -> str | None:
         for word in words:
-            if "\\" in word or (":" in word and len(word) > 2):
+            if _looks_like_path(word):
                 return word
         return None
 
-    def _need_project() -> str:
+    def _need_project() -> tuple[None, str]:
         proj_list = ", ".join(known_projects) if known_projects else "none registered"
-        return f"Which project? Registered projects are: {proj_list}"
+        return None, f"Which project? Registered projects are: {proj_list}"
 
-    # Create spec from template — must come before "generate spec" to catch "create spec using X template"
+    def _number(default: int) -> int:
+        m = re.search(r"\b(\d+)\b", command)
+        return int(m.group(1)) if m else default
+
+    # Create spec from template: the sentence also contains "create spec", and the template
+    # name is an argument, so this is decided before phrase matching.
     if "template" in cmd:
         template_name = None
         for tname in _TEMPLATE_DESCRIPTIONS:
@@ -4094,35 +4497,84 @@ def optima(command: str) -> str:
                 template_name = tname
                 break
         if not template_name:
-            available = "\n".join(f"  {n:<12} — {d}" for n, d in _TEMPLATE_DESCRIPTIONS.items())
-            return (
-                "Available templates:\n" + available + "\n\n"
+            available = md_table(["Template", "Description"], [[n, d] for n, d in _TEMPLATE_DESCRIPTIONS.items()])
+            return None, (
+                "Available templates:\n\n" + available + "\n\n"
                 "Example: 'optima: create spec for MyProject using fastapi template'"
             )
         proj = _find_project()
         if not proj:
             return _need_project()
-        return create_spec_from_template(proj, template_name)
+        return "create_spec_from_template", {"project": proj, "template": template_name}
 
-    # Generate spec from readme
-    if any(kw in cmd for kw in ("generate spec", "create spec", "from readme", "auto generate", "auto-generate")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return update_spec_from_readme(proj)
+    # Text used for routing: no free-text argument, project name or path.
+    text = cmd
+    cuts = [(text.find(t), t) for t in _ARGUMENT_TRIGGERS if t in text]
+    if cuts:
+        pos, trig = min(cuts)
+        text = text[:pos + len(trig)]
+    proj_for_text = _find_project()
+    if proj_for_text:
+        text = re.sub(r"(?<![a-z0-9_])" + re.escape(proj_for_text.lower()) + r"(?![a-z0-9_])", " ", text)
+    text = " ".join(w for w in text.split() if not _looks_like_path(w))
 
-    # v0.7: Sync all agent configs
-    if any(kw in cmd for kw in ("sync all agent", "generate agent config", "generate all agent", "update all agent", "sync agents for")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return sync_all_agents(proj)
+    rule = _optima_route(text)
+    if rule is None:
+        return None, _optima_help()
 
-    # v0.7: Sync single agent config
-    if any(kw in cmd for kw in ("sync cursor", "sync codex", "sync claude", "sync antigravity")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
+    # Rules that do not need a project.
+    if rule == "health":
+        return "health_check", {}
+    if rule == "dashboard":
+        return "open_dashboard", {}
+    if rule == "registered":
+        return "list_registered_projects", {}
+    if rule in ("install_change_hook", "uninstall_change_hook"):
+        proj_h = _find_project()
+        if "project" in text and proj_h:
+            return rule, {"scope": "project", "project": proj_h}
+        return rule, {"scope": "user"}
+    if rule == "list_projects":
+        return "list_projects", {}
+    if rule == "search":
+        keyword = ""
+        for trigger in _SEARCH_TRIGGERS:
+            idx = cmd.find(trigger)
+            if idx != -1:
+                keyword = command[idx + len(trigger):].strip()
+                break
+        if not keyword:
+            return None, (
+                "Search for what?\n"
+                "Examples:\n"
+                "  'optima: search for PostgreSQL'\n"
+                "  'optima: which projects use React'"
+            )
+        return "search_spec", {"keyword": keyword}
+    if rule == "register":
+        proj_path = _find_path()
+        proj_name = None
+        for i, w in enumerate(words):
+            if w.lower() == "register" and i + 1 < len(words):
+                candidate = words[i + 1]
+                if not _looks_like_path(candidate):
+                    proj_name = candidate
+                break
+        if not proj_name:
+            return None, "Usage: register <ProjectName> <C:\\path\\to\\project>"
+        if not proj_path:
+            return None, f"Usage: register {proj_name} <C:\\path\\to\\project>"
+        return "register_project", {"name": proj_name, "path": proj_path}
+
+    proj = _find_project()
+    if not proj:
+        return _need_project()
+
+    if rule == "from_readme":
+        return "update_spec_from_readme", {"project": proj}
+    if rule == "sync_all":
+        return "sync_all_agents", {"project": proj}
+    if rule == "sync_agent":
         agent_key = "cursor"
         if "codex" in cmd:
             agent_key = "codex"
@@ -4130,289 +4582,157 @@ def optima(command: str) -> str:
             agent_key = "claude"
         elif "antigravity" in cmd:
             agent_key = "antigravity"
-        return sync_agent(proj, agent_key)
-
-    # v0.7: Install agent sync hook (before install_drift_hook to get priority)
-    if any(kw in cmd for kw in ("install sync hook", "agent sync hook", "sync hook")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return install_sync_hook(proj)
-
-    # Install drift hook
-    if any(kw in cmd for kw in ("install hook", "auto drift", "drift hook", "post commit", "post-commit")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return install_drift_hook(proj)
-
-    # Drift history
-    if any(kw in cmd for kw in ("drift history", "show drift", "past drift", "drift log")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        m = re.search(r"\b(\d+)\b", command)
-        n = int(m.group(1)) if m else 10
-        return get_drift_history(proj, n)
-
-    # Resolve drift
-    if any(kw in cmd for kw in ("resolve drift", "mark resolved", "fix drift", "dismiss")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
+        return "sync_agent", {"project": proj, "agent": agent_key}
+    if rule == "sync_hook":
+        return "install_sync_hook", {"project": proj}
+    if rule == "drift_hook":
+        return "install_drift_hook", {"project": proj}
+    if rule == "drift_history":
+        return "get_drift_history", {"project": proj, "limit": _number(10)}
+    if rule == "resolve_drift":
         event_id = ""
         for word in words:
             wl = word.lower()
             if len(wl) in (7, 8) and re.match(r"^[a-f0-9]+$", wl):
                 event_id = wl
                 break
-        return mark_drift_resolved(proj, event_id)
-
-    # Detect drift (must come after history/resolve/hook checks)
-    if any(kw in cmd for kw in ("detect drift", "check drift", "analyse", "analyze", "check commit")) or (
-        "drift" in cmd and not any(
-            kw in cmd for kw in ("history", "log", "resolved", "resolve", "hook", "post commit", "post-commit")
-        )
-    ):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        m = re.search(r"\b(\d+)\b", command)
-        n = int(m.group(1)) if m else 1
-        return detect_drift(proj, n)
-
-    # Compare spec to code
-    if any(kw in cmd for kw in ("compare", "violations", "scan code", "check code")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return compare_spec_to_code(proj)
-
-    # Validate spec — check "check spec" before plain "check" to avoid routing to health_check
-    if "check spec" in cmd or any(kw in cmd for kw in ("validate", "missing", "complete")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return validate_spec(proj)
-
-    # v0.7: Agent status (before health/status check to avoid "status" keyword clash)
-    if any(kw in cmd for kw in ("agent status", "check agent", "which agent", "agent files", "agent sync")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return agent_status(proj)
-
-    # Health check
-    if any(kw in cmd for kw in ("health", "status", "check", "version", "diagnostic")):
-        return health_check()
-
-    # Git diff / commit history
-    if any(kw in cmd for kw in ("commit", "git", "history", "diff", "changes")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        m = re.search(r"\b(\d+)\b", command)
-        n = int(m.group(1)) if m else 5
-        return get_diff_summary(proj, n)
-
-    # Search across all registered project specs
-    if any(kw in cmd for kw in ("search", "which project", "lookup")):
-        keyword = ""
-        for trigger in (
-            "search for ", "search ",
-            "lookup ",
-            "which projects use ", "which projects have ",
-            "which project use ", "which project have ",
-        ):
-            idx = cmd.find(trigger)
-            if idx != -1:
-                keyword = command[idx + len(trigger):].strip()
-                break
-        if not keyword:
-            return (
-                "Search for what?\n"
-                "Examples:\n"
-                "  'optima: search for PostgreSQL'\n"
-                "  'optima: which projects use React'"
-            )
-        return search_spec(keyword)
-
-    # Find spec sources
-    if any(kw in cmd for kw in ("sources", "find sources", "what files", "spec files")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return find_spec_sources(proj)
-
-    # Export spec
-    if any(kw in cmd for kw in ("export", "save as", "generate pdf", "generate markdown", "claudemd", "claude.md")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
+        return "mark_drift_resolved", {"project": proj, "event_id": event_id}
+    if rule == "detect_drift":
+        return "detect_drift", {"project": proj, "commits": _number(1)}
+    if rule == "compare":
+        return "compare_spec_to_code", {"project": proj}
+    if rule == "validate":
+        return "validate_spec", {"project_path": proj}
+    if rule == "agent_status":
+        return "agent_status", {"project": proj}
+    if rule == "diff":
+        return "get_diff_summary", {"project": proj, "commits": _number(5)}
+    if rule == "sources":
+        return "find_spec_sources", {"project_path": proj}
+    if rule == "export":
         fmt = "markdown"
         if "pdf" in cmd:
             fmt = "pdf"
         elif any(kw in cmd for kw in ("claudemd", "claude.md", "claude md")):
             fmt = "claudemd"
-        return export_spec(proj, fmt)
-
-    # Register project — check before "registered" to avoid substring clash
-    if "register" in cmd and "registered" not in cmd:
-        proj_path = _find_path()
-        proj_name = None
-        for i, w in enumerate(words):
-            if w.lower() == "register" and i + 1 < len(words):
-                candidate = words[i + 1]
-                if "\\" not in candidate and ":" not in candidate:
-                    proj_name = candidate
-                break
-        if not proj_name:
-            return "Usage: register <ProjectName> <C:\\path\\to\\project>"
-        if not proj_path:
-            return f"Usage: register {proj_name} <C:\\path\\to\\project>"
-        return register_project(proj_name, proj_path)
-
-    # List registered projects
-    if any(kw in cmd for kw in ("registered", "registry", "my project")):
-        return list_registered_projects()
-
-    # List projects (scan) — after registered check to avoid "list registered" ambiguity
-    if any(kw in cmd for kw in ("list", "scan", "find project", "show project")):
-        return list_projects()
-
-    # Session context
-    if any(kw in cmd for kw in ("session", "context", "briefing", "orient", "start", "begin")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return get_session_context(proj)
-
-    # Get section
-    if any(kw in cmd for kw in ("section", "get section", "show section")):
-        proj = _find_project()
+        return "export_spec", {"project": proj, "format": fmt}
+    if rule == "session":
+        return "get_session_context", {"project": proj}
+    if rule == "section":
         section = _find_section()
-        if not proj:
-            return _need_project()
         if not section:
-            return f"Which section? Known sections: {', '.join(_SECTION_KEYWORDS)}"
-        return get_section(proj, section)
-
-    # Add decision — provide call syntax; content extraction from NL is ambiguous
-    if any(kw in cmd for kw in ("decision", "log decision", "record decision")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return (
+            return None, f"Which section? Known sections: {', '.join(_OPTIMA_SECTION_KEYWORDS)}"
+        return "get_section", {"project_path": proj, "section": section}
+    if rule == "decision":
+        return None, (
             f"To log a decision for {proj}, call:\n"
             f"  add_decision('{proj}', 'decision text', 'reason text')"
         )
-
-    # Update section — provide call syntax; content extraction from NL is ambiguous
-    if any(kw in cmd for kw in ("update", "add to", "append", "write")):
-        proj = _find_project()
+    if rule == "update":
         section = _find_section()
-        if not proj:
-            return _need_project()
         if not section:
-            return (
-                f"Which section? Known sections: {', '.join(_SECTION_KEYWORDS)}\n"
+            return None, (
+                f"Which section? Known sections: {', '.join(_OPTIMA_SECTION_KEYWORDS)}\n"
                 f"Then call: update_section('{proj}', '<section>', 'content')"
             )
-        return (
+        return None, (
             f"To update '{section}' in {proj}, call:\n"
             f"  update_section('{proj}', '{section}', 'your content here')"
         )
+    if rule == "get_spec":
+        return "get_spec", {"project_path": proj}
+    if rule == "coverage":
+        return "spec_coverage_report", {"project": proj}
+    if rule == "conflicts":
+        return "detect_spec_conflicts", {"project": proj}
+    if rule == "suggest":
+        return "suggest_constraints", {"project": proj}
+    if rule == "spec_history":
+        return "spec_history", {"project": proj}
+    if rule == "recommend":
+        return "recommend_spec_improvements", {"project": proj}
+    if rule == "change_log":
+        kwargs: dict = {"project": proj}
+        for word, value in (("claude", "claude"), ("likely", "likely"), ("mcp", "mcp"), ("ai", "ai"), ("user", "user")):
+            if re.search(r"\b" + word + r"\b", text):
+                kwargs["editor"] = value
+                break
+        if re.search(r"\btoday\b", text):
+            kwargs["since"] = "today"
+        return "get_change_log", kwargs
+    if rule == "pause_tracking":
+        return "set_change_tracking", {"project": proj, "enabled": False}
+    if rule == "resume_tracking":
+        return "set_change_tracking", {"project": proj, "enabled": True}
+    if rule == "clear_change_log":
+        return "clear_change_log", {"project": proj}
+    return None, _optima_help()
 
-    # Get spec
-    if any(kw in cmd for kw in ("spec", "requirements", "get spec", "load spec", "show spec")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return get_spec(proj)
 
-    # Dashboard
-    if any(kw in cmd for kw in ("dashboard", "open dashboard", "web ui", "browser")):
-        return open_dashboard()
-
-    # Spec intelligence — coverage report
-    if any(kw in cmd for kw in ("coverage", "spec coverage", "coverage report", "spec score")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return spec_coverage_report(proj)
-
-    # Spec intelligence — conflict detection
-    if any(kw in cmd for kw in ("conflict", "spec conflict", "contradictions", "inconsistencies")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return detect_spec_conflicts(proj)
-
-    # Spec intelligence — suggest constraints
-    if any(kw in cmd for kw in ("suggest constraints", "suggest rules", "missing rules", "constraint suggestions")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return suggest_constraints(proj)
-
-    # Spec intelligence — spec history
-    if any(kw in cmd for kw in ("spec history", "spec changes", "spec commits", "spec log")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return spec_history(proj)
-
-    # Spec intelligence — recommend improvements (full analysis)
-    if any(kw in cmd for kw in ("recommend", "improve spec", "spec improvements", "spec analysis", "analyse spec", "analyze spec")):
-        proj = _find_project()
-        if not proj:
-            return _need_project()
-        return recommend_spec_improvements(proj)
-
-    # No match — return help
-    return (
-        "Optima — available commands:\n\n"
-        "  health / status / version                  → health check\n"
-        "  list my projects                           → scan for projects\n"
-        "  registered / my projects                   → show registry\n"
-        "  session context for <project>              → session briefing\n"
-        "  spec for <project>                         → load full spec\n"
-        "  section <name> for <project>               → get one section\n"
-        "  validate <project>                         → check spec coverage\n"
-        "  sources for <project>                      → find spec files\n"
-        "  compare code in <project>                  → spec vs code check\n"
-        "  last 5 commits in <project>                → git history\n"
-        "  update <section> in <project>              → write to spec\n"
-        "  decision for <project>                     → log architecture decision\n"
-        "  generate spec for <project>                → create trackpilot.yaml from README\n"
-        "  register <name> <path>                     → add project to registry\n"
-        "  search for <keyword>                       → search specs across all projects\n"
-        "  which projects use <keyword>               → search specs across all projects\n"
-        "  create spec for <proj> using <tpl> template → generate from template (fastapi/react/fullstack/cli/mcp)\n"
-        "  export <project> as markdown               → export spec as .md file\n"
-        "  export <project> as pdf                    → export spec as .pdf file\n"
-        "  create claudemd for <project>              → export spec as CLAUDE.md\n"
-        "  detect drift in <project>                  → AI drift check on last commit (requires Groq key)\n"
-        "  show drift history for <project>           → show past drift events\n"
-        "  resolve drift for <project> <event_id>    → mark a drift event resolved\n"
-        "  install drift hook for <project>           → auto-run drift check after every commit\n"
-        "\nv0.7 — Multi-agent support:\n"
-        "  sync all agents for <project>             → generate .cursorrules, AGENTS.md, CLAUDE.md, .antigravity\n"
-        "  sync cursor for <project>                 → regenerate .cursorrules only\n"
-        "  sync codex for <project>                  → regenerate AGENTS.md only\n"
-        "  sync claude for <project>                 → regenerate CLAUDE.md only\n"
-        "  sync antigravity for <project>            → regenerate .antigravity only\n"
-        "  agent status for <project>                → show which configs exist and are in sync\n"
-        "  install sync hook for <project>           → auto-sync agent configs after every commit\n"
-        "\nv0.8 — Web Dashboard:\n"
-        "  open dashboard / web ui / browser          → open Optima Dashboard at http://localhost:7842\n"
-        "\nv0.9 — Spec Intelligence:\n"
-        "  spec coverage for <project>               → score spec vs codebase (0-100)\n"
-        "  spec conflicts for <project>              → detect internal contradictions\n"
-        "  suggest constraints for <project>         → infer missing rules from code patterns\n"
-        "  spec history for <project>                → git commits touching spec files\n"
-        "  recommend improvements for <project>      → full analysis + optional AI synthesis\n"
-    )
+def _optima_help() -> str:
+    help_groups: list[tuple[str, list[list[str]]]] = [
+        ("", [
+            ["health / status / version", "health check"],
+            ["list my projects", "scan for projects"],
+            ["registered / my projects", "show registry"],
+            ["session context for <project>", "session briefing"],
+            ["spec for <project>", "load full spec"],
+            ["section <name> for <project>", "get one section"],
+            ["validate <project>", "check spec coverage"],
+            ["sources for <project>", "find spec files"],
+            ["compare code in <project>", "spec vs code check"],
+            ["last 5 commits in <project>", "git history"],
+            ["update <section> in <project>", "write to spec"],
+            ["decision for <project>", "log architecture decision"],
+            ["generate spec for <project>", "create trackpilot.yaml from README"],
+            ["register <name> <path>", "add project to registry"],
+            ["search for <keyword>", "search specs across all projects"],
+            ["which projects use <keyword>", "search specs across all projects"],
+            ["create spec for <proj> using <tpl> template", "generate from template (fastapi/react/fullstack/cli/mcp)"],
+            ["export <project> as markdown", "export spec as .md file"],
+            ["export <project> as pdf", "export spec as .pdf file"],
+            ["create claudemd for <project>", "export spec as CLAUDE.md"],
+            ["detect drift in <project>", "AI drift check on last commit (requires Groq key)"],
+            ["show drift history for <project>", "show past drift events"],
+            ["resolve drift for <project> <event_id>", "mark a drift event resolved"],
+            ["install drift hook for <project>", "auto-run drift check after every commit"],
+        ]),
+        ("v0.7 — Multi-agent support:", [
+            ["sync all agents for <project>", "generate .cursorrules, AGENTS.md, CLAUDE.md, .antigravity"],
+            ["sync cursor for <project>", "regenerate .cursorrules only"],
+            ["sync codex for <project>", "regenerate AGENTS.md only"],
+            ["sync claude for <project>", "regenerate CLAUDE.md only"],
+            ["sync antigravity for <project>", "regenerate .antigravity only"],
+            ["agent status for <project>", "show which configs exist and are in sync"],
+            ["install sync hook for <project>", "auto-sync agent configs after every commit"],
+        ]),
+        ("v0.8 — Web Dashboard:", [
+            ["open dashboard / web ui / browser", "open Optima Dashboard at http://localhost:7842"],
+        ]),
+        ("v0.12 — Change Log:", [
+            ["change log for <project>", "who changed which lines (User / AI Agent), newest first"],
+            ["who changed <project> today", "today's changes"],
+            ["ai changes in <project>", "only AI Agent changes"],
+            ["pause tracking for <project>", "stop recording changes (history kept)"],
+            ["resume tracking for <project>", "record changes again"],
+            ["clear change log for <project>", "delete history and snapshots"],
+            ["install change hook", "record Claude Code edits as confirmed (user settings)"],
+            ["uninstall change hook", "remove Optima's Claude Code hook"],
+        ]),
+        ("v0.9 — Spec Intelligence:", [
+            ["spec coverage for <project>", "score spec vs codebase (0-100)"],
+            ["spec conflicts for <project>", "detect internal contradictions"],
+            ["suggest constraints for <project>", "infer missing rules from code patterns"],
+            ["spec history for <project>", "git commits touching spec files"],
+            ["recommend improvements for <project>", "full analysis + optional AI synthesis"],
+        ]),
+    ]
+    help_lines = ["Optima — available commands:", ""]
+    for title, rows in help_groups:
+        if title:
+            help_lines += [title, ""]
+        help_lines += [md_table(["Command", "Action"], rows), ""]
+    return "\n".join(help_lines)
 
 
 # ---------------------------------------------------------------------------
@@ -4422,4 +4742,5 @@ def optima(command: str) -> str:
 if __name__ == "__main__":
     log.info("Optima v%s starting...", SERVER_VERSION)
     _start_file_watcher()
+    threading.Thread(target=_compact_change_logs, name="optima-changelog-compact", daemon=True).start()
     mcp.run()

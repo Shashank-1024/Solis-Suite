@@ -630,18 +630,23 @@ async def test_groq_key(body: GroqKeyBody):
     if not key:
         raise HTTPException(status_code=400, detail="Key is required")
     try:
-        from groq import Groq
-        client = Groq(api_key=key)
-        client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": "hi"}],
-            max_tokens=1,
+        from groq_client import GroqCallError, complete
+        # Test against the configured model (GROQ_MODEL, default openai/gpt-oss-120b).
+        # Reasoning tokens count toward the budget, so allow enough for a short reply.
+        complete(
+            [{"role": "user", "content": "Reply with the word ok."}],
+            api_key=key,
+            max_completion_tokens=200,
+            reasoning_effort="low",
+            timeout=30.0,
         )
         return {"valid": True, "error": None}
     except ImportError:
         return {"valid": False, "error": "groq package not installed — run: pip install groq"}
-    except Exception as e:
+    except GroqCallError as e:
         return {"valid": False, "error": str(e)}
+    except Exception as e:
+        return {"valid": False, "error": f"Key test failed: {type(e).__name__}"}
 
 
 @app.post("/api/onboarding/save-groq-key")

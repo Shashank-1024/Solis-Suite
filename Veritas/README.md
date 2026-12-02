@@ -66,4 +66,4 @@ Frontend dev server runs at **http://localhost:5173** and proxies `/api` request
    - **Safety check** — hardcoded credentials, SQL injection, XSS, and other security issues
    - **Completeness check** — stub functions, TODO placeholders, missing error handling
 
-Powered by Groq's `llama-3.3-70b-versatile` model.
+Powered by Groq. The model is set by `GROQ_MODEL` in `backend/.env` (default `openai/gpt-oss-120b`; Groq retired `llama-3.3-70b-versatile` for free/developer accounts on 2026-08-16). If Groq retires a model, change `GROQ_MODEL`; no code change is needed. Current models: https://console.groq.com/docs/models
