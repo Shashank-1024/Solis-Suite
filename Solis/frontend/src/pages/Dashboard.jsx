@@ -7,7 +7,7 @@ import AmbientOrbs from '../components/AmbientOrbs.jsx'
 const DOWNLOADS = [
   {
     name: 'Download Optima',
-    desc: 'The local MCP server that gives Claude Code persistent spec memory.',
+    desc: 'The local tool that gives your AI coding agents persistent spec memory.',
     href: '/optima',
     disabled: false,
     cta: 'Download',

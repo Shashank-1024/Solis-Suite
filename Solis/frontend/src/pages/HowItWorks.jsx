@@ -18,7 +18,7 @@ function StepIcon({ children }) {
 const OPTIMA_STEPS = [
   {
     title: 'Write your spec',
-    desc: 'Describe what you\'re building in a spec file — Optima parses markdown, YAML, or plain text.',
+    desc: 'Put your goals, tech stack (including what\'s off-limits), constraints and decisions in one trackpilot.yaml, or start from a template: FastAPI, React, full-stack, CLI or MCP server. Optima also reads your README and any spec docs you already have.',
     icon: (
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--accent-amber)" strokeWidth="2">
         <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
@@ -28,7 +28,7 @@ const OPTIMA_STEPS = [
   },
   {
     title: 'Register your project',
-    desc: 'Optima runs as a local MCP server, giving Claude persistent memory of your spec across sessions. No agent? Use it from VS Code or the command line.',
+    desc: 'One click on "Register this workspace" in VS Code, one command in your terminal, or just ask your AI agent to do it.',
     icon: (
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--accent-amber)" strokeWidth="2">
         <circle cx="12" cy="12" r="10" />
@@ -37,11 +37,41 @@ const OPTIMA_STEPS = [
     ),
   },
   {
-    title: 'Build, and let it catch drift',
-    desc: 'As code changes, Optima flags anything that drifts from what the spec actually said, and its Change Log shows which edits were yours and which were AI\'s.',
+    title: 'Keep every AI agent on spec',
+    desc: 'Agents that plug into Optima\'s tools, like Claude Code, look up the spec whenever they need it. For Claude Code, Codex, Cursor and Antigravity, Optima also writes CLAUDE.md, AGENTS.md, .cursorrules and .antigravity from your spec and keeps them in sync, backing up each file before it changes.',
+    icon: (
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--accent-amber)" strokeWidth="2">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+        <path d="M9 12l2 2 4-4" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Use it with or without an agent',
+    desc: 'All 37 tools also run from a dropdown in the VS Code sidebar, the command palette or the command line, no AI agent needed. Results come back as readable tables and reports.',
+    icon: (
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--accent-amber)" strokeWidth="2">
+        <polyline points="4 17 10 11 4 5" />
+        <path d="M12 19h8" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Catch drift',
+    desc: 'A git hook has AI review each commit against your spec and reports violations by severity. In VS Code, the Live Spec Monitor flags prohibited tech when you save a file, no AI needed.',
     icon: (
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--accent-amber)" strokeWidth="2">
         <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+      </svg>
+    ),
+  },
+  {
+    title: 'See who changed what',
+    desc: 'The Change Log records each code change as made by you or by an AI agent, with the time, file and lines. Edits reported by Claude Code are confirmed, others are marked "likely". Filter it, export it to CSV; it stays on your machine.',
+    icon: (
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--accent-amber)" strokeWidth="2">
+        <circle cx="12" cy="12" r="10" />
+        <polyline points="12 6 12 12 16 14" />
       </svg>
     ),
   },

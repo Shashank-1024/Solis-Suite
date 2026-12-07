@@ -74,11 +74,11 @@ export default function Landing() {
           <ProductCard
             name="Optima"
             gradientClass="gradient-text-optima"
-            tagline="Persistent spec memory for Claude Code. Keeps your agent's understanding of the project aligned with what you actually meant."
+            tagline="Persistent spec memory for your AI coding agents. Keeps their understanding of the project aligned with what you actually meant."
             features={[
               '37 MCP tools for spec-aware development',
               'Drift detection, plus a Change Log of your edits vs AI edits',
-              'Runs locally — with Claude Code, or on its own from VS Code and the CLI',
+              'Runs locally — with your AI agent, or on its own from VS Code and the CLI',
             ]}
             onMouseEnter={() => setHoveredProduct('optima')}
             onMouseLeave={() => setHoveredProduct(null)}

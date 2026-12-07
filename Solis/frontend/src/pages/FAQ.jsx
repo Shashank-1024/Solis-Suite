@@ -12,7 +12,7 @@ const QUESTIONS = [
   },
   {
     q: "What's the difference between Optima and Veritas?",
-    a: 'Optima runs locally alongside Claude Code, giving it persistent memory of your project spec so it stays aligned with what you actually meant. Veritas is a hosted, web-based tool for checking any AI chatbot\'s code output against what you asked for.',
+    a: 'Optima runs locally alongside your AI coding agents, giving them persistent memory of your project spec so they stay aligned with what you actually meant. Veritas is a hosted, web-based tool for checking any AI chatbot\'s code output against what you asked for.',
   },
   {
     q: 'Does Veritas work with any programming language?',
@@ -32,7 +32,7 @@ const QUESTIONS = [
   },
   {
     q: 'Does Optima send my code anywhere?',
-    a: 'No, by default. Optima runs entirely locally and only reads your project\'s spec files. Its Change Log also stays on your machine and records only who changed which lines, never the code itself. The one exception is AI drift detection, which sends recent code changes and your spec to Groq if you\'ve configured a Groq API key for that feature.',
+    a: 'No, by default. Optima runs entirely locally, and what it reads stays on your machine. Its Change Log also stays on your machine and records only who changed which lines, never the code itself. The one exception is AI drift detection, which sends recent code changes and your spec to Groq if you\'ve configured a Groq API key for that feature.',
   },
   {
     q: 'Can I use Solis on multiple devices?',

@@ -30,3 +30,5 @@ frontend/dist/
 
 # NOTE: backend/assets/ is deliberately NOT ignored: backend/assets/optima.zip must be deployed
 # (it is served only through the login-gated /api/optima/download endpoint).
+
+.vercel
