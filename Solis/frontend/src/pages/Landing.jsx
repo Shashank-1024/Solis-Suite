@@ -44,13 +44,13 @@ export default function Landing() {
             margin: '0 0 1.5rem',
           }}
         >
-          Build with AI.<br />
-          <span className="gradient-text">Verify what it gives you.</span>
+          Build with AI,<br />
+          <span className="gradient-text">without losing the plot.</span>
         </h1>
 
         <p style={{ fontSize: '1.1875rem', color: 'var(--text-secondary)', maxWidth: '620px', margin: '0 auto 2.5rem', lineHeight: 1.65 }}>
-          Solis is the home for Optima and Veritas — the tools that keep AI-generated
-          code and specs honest, from your editor to your chatbot.
+          Optima keeps every AI agent on your project's spec and shows which changes were
+          yours and which were AI's. Veritas checks the code it gives you.
         </p>
 
         <div style={{ display: 'flex', gap: '1rem', justifyContent: 'center', flexWrap: 'wrap' }}>
